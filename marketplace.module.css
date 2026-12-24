@@ -1,0 +1,239 @@
+.root {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.header {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px 16px;
+	border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+	flex: 0 0 auto;
+}
+
+.controlsRow {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.searchInput {
+	flex: 1 1 220px;
+	min-width: 0;
+}
+
+.categorySelect {
+	height: 36px;
+	padding: 0 10px;
+	border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+	border-radius: 6px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	font-size: 0.85rem;
+	max-width: 100%;
+	min-width: 0;
+}
+
+.refreshBtn {
+	flex: 0 0 auto;
+}
+
+.metaRow {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 12px;
+	font-size: 0.78rem;
+	opacity: 0.68;
+	font-variant-numeric: tabular-nums;
+}
+
+.statusBanner {
+	padding: 7px 10px;
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--color-accent, #0a84ff) 14%, transparent);
+	font-size: 0.82rem;
+}
+
+.scrollArea {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	-webkit-overflow-scrolling: touch;
+	scrollbar-width: none;
+	-ms-overflow-style: none;
+	padding: 14px 16px 24px;
+}
+
+.scrollArea::-webkit-scrollbar {
+	display: none;
+}
+
+.grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+	gap: 12px;
+}
+
+.card {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 14px;
+	border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+	border-radius: 10px;
+	background: color-mix(in srgb, currentColor 2.5%, transparent);
+	min-width: 0;
+}
+
+.cardInstalled {
+	border-color: color-mix(in srgb, var(--color-accent, #0a84ff) 38%, transparent);
+}
+
+.cardTop {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 8px;
+	min-width: 0;
+}
+
+.cardTitleGroup {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.cardTitle {
+	margin: 0;
+	font-size: 0.96rem;
+	font-weight: 650;
+	line-height: 1.25;
+	overflow-wrap: anywhere;
+}
+
+.cardId {
+	font-size: 0.74rem;
+	opacity: 0.65;
+	overflow-wrap: anywhere;
+}
+
+.installedBadge {
+	display: inline-flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 3px;
+	padding: 2px 7px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--color-accent, #0a84ff) 18%, transparent);
+	font-size: 0.72rem;
+	font-weight: 600;
+}
+
+.cardMeta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	font-size: 0.76rem;
+}
+
+.versionBadge {
+	padding: 2px 7px;
+	border-radius: 999px;
+	border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+	font-size: 0.72rem;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	opacity: 0.85;
+}
+
+.categoryTag {
+	padding: 2px 7px;
+	border-radius: 5px;
+	background: color-mix(in srgb, currentColor 8%, transparent);
+	opacity: 0.85;
+}
+
+.authorText {
+	opacity: 0.65;
+}
+
+.cardDesc {
+	margin: 0;
+	font-size: 0.84rem;
+	line-height: 1.45;
+	opacity: 0.88;
+	flex: 1 1 auto;
+	overflow-wrap: anywhere;
+}
+
+.cardFooter {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding-top: 6px;
+	border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.repoLink {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	color: inherit;
+	opacity: 0.72;
+	text-decoration: none;
+	font-size: 0.8rem;
+}
+
+.repoLink:hover {
+	opacity: 1;
+	text-decoration: underline;
+}
+
+.placeholder {
+	padding: 28px 16px;
+	font-size: 0.9rem;
+	opacity: 0.65;
+	text-align: center;
+}
+
+@media (max-width: 680px) {
+	.header {
+		padding: 10px 12px;
+	}
+
+	.controlsRow {
+		gap: 6px;
+	}
+
+	.searchInput {
+		flex: 1 1 100%;
+	}
+
+	.categorySelect {
+		flex: 1 1 auto;
+	}
+
+	.scrollArea {
+		padding: 10px 12px 24px;
+	}
+
+	.grid {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 10px;
+	}
+
+	.card {
+		padding: 12px;
+	}
+}

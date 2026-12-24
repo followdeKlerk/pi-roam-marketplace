@@ -1,0 +1,130 @@
+// The Marketplace plugin's contract: seeded directory kind, schemas, and view ID.
+
+import {
+	admin,
+	arr,
+	bool,
+	editor,
+	type IdOf,
+	int,
+	method,
+	obj,
+	opt,
+	type Static,
+	str,
+	viewer,
+} from "@earendil-works/pi-roam/v1";
+import { messages } from "./messages.ts";
+import { marketplacePlugin } from "./plugin.ts";
+
+export { messages } from "./messages.ts";
+
+/** Default marketplace configuration: exomoon0/pi-roam-directory refreshed every 12 hours. */
+export const DEFAULT_MARKETPLACE_CONFIG = {
+	catalogUrl: "https://raw.githubusercontent.com/exomoon0/pi-roam-directory/main/data/plugins.json",
+	refreshHours: 12,
+} as const;
+
+export const MARKETPLACE_CONFIG_FIELDS = {
+	catalogUrl: str(),
+	refreshHours: int(),
+};
+
+export const MarketplaceConfig = obj(MARKETPLACE_CONFIG_FIELDS);
+export type MarketplaceConfig = Static<typeof MarketplaceConfig>;
+
+export const MarketplaceConfigPatch = obj({
+	catalogUrl: opt(str()),
+	refreshHours: opt(int()),
+});
+export type MarketplaceConfigPatch = Static<typeof MarketplaceConfigPatch>;
+
+export const CatalogPlugin = obj({
+	id: str(),
+	name: str(),
+	category: str(),
+	description: str(),
+	repoUrl: str(),
+	installCmd: str(),
+	authorName: str(),
+	authorGithub: opt(str()),
+	notes: opt(str()),
+	version: opt(str()),
+	installed: bool(),
+	installedSource: opt(str()),
+});
+export type CatalogPlugin = Static<typeof CatalogPlugin>;
+
+export const CatalogResult = obj({
+	fetchedAt: int(),
+	plugins: arr(CatalogPlugin),
+});
+export type CatalogResult = Static<typeof CatalogResult>;
+
+export const InstallResult = obj({
+	ok: bool(),
+	pluginId: str(),
+	source: str(),
+	output: str(),
+});
+export type InstallResult = Static<typeof InstallResult>;
+
+export const RemoveResult = obj({
+	ok: bool(),
+	source: str(),
+	output: str(),
+});
+export type RemoveResult = Static<typeof RemoveResult>;
+
+/** View ID for the built-in Marketplace browser view. */
+export const MarketplaceView = marketplacePlugin.view("browse");
+
+/**
+ * Marketplace kind: seeded once in Pi so you can browse, search, and one-click install
+ * community plugins from pi-roam-directory with 12-hour auto-updates.
+ */
+export const MarketplaceKind = marketplacePlugin.thing("directory", {
+	version: 1,
+	make: { atLeast: { people: editor, agents: admin } },
+	override: true,
+	state: MARKETPLACE_CONFIG_FIELDS,
+	methods: {
+		listCatalog: method(obj({ refresh: opt(bool()) }), CatalogResult),
+		installPlugin: method(
+			obj({
+				id: str(),
+				repoUrl: str(),
+				installCmd: str(),
+			}),
+			InstallResult,
+		),
+		removePlugin: method(obj({ source: str() }), RemoveResult),
+		configure: method(MarketplaceConfigPatch),
+	},
+	ticks: {
+		read: {
+			label: messages.message("tickRead"),
+			gives: ["catalogUrl", "refreshHours", "listCatalog"],
+			atLeast: viewer,
+		},
+		edit: {
+			label: messages.message("tickEdit"),
+			gives: ["read", "installPlugin", "removePlugin", "configure"],
+			atLeast: { people: editor, agents: admin },
+		},
+	},
+	input: MarketplaceConfigPatch,
+	seed: { name: "Marketplace", input: {} },
+});
+
+export type MarketplaceId = IdOf<typeof MarketplaceKind>;
+export const MarketplaceId = str<MarketplaceId>();
+
+/** Clamp auto-refresh interval to a sensible range (1 to 168 hours). */
+export function clampRefreshHours(
+	value: number | undefined,
+	fallback: number = DEFAULT_MARKETPLACE_CONFIG.refreshHours,
+): number {
+	if (value === undefined || !Number.isFinite(value)) return fallback;
+	return Math.max(1, Math.min(168, Math.round(value)));
+}
