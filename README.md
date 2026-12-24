@@ -1,4 +1,4 @@
-# Marketplace for Pi Roam
+# Marketplace
 
 Browse, search, and one-click install community Pi Roam plugins from inside Pi Roam.
 

@@ -50,6 +50,9 @@ export const CatalogPlugin = obj({
 	authorGithub: opt(str()),
 	notes: opt(str()),
 	version: opt(str()),
+	checkedAt: opt(str()),
+	requirements: opt(str()),
+	installedVersion: opt(str()),
 	installed: bool(),
 	installedSource: opt(str()),
 });
@@ -99,6 +102,7 @@ export const MarketplaceKind = marketplacePlugin.thing("directory", {
 			InstallResult,
 		),
 		removePlugin: method(obj({ source: str() }), RemoveResult),
+		updatePlugin: method(obj({ source: str() }), RemoveResult),
 		configure: method(MarketplaceConfigPatch),
 	},
 	ticks: {
@@ -109,7 +113,7 @@ export const MarketplaceKind = marketplacePlugin.thing("directory", {
 		},
 		edit: {
 			label: messages.message("tickEdit"),
-			gives: ["read", "installPlugin", "removePlugin", "configure"],
+			gives: ["read", "installPlugin", "removePlugin", "updatePlugin", "configure"],
 			atLeast: { people: editor, agents: admin },
 		},
 	},
@@ -127,4 +131,22 @@ export function clampRefreshHours(
 ): number {
 	if (value === undefined || !Number.isFinite(value)) return fallback;
 	return Math.max(1, Math.min(168, Math.round(value)));
+}
+
+/** Compare dotted versions: negative when a < b, 0 when equal, positive when a > b. Prerelease sorts before release. */
+export function compareVersions(a: string, b: string): number {
+	const parse = (v: string) => {
+		const [core, pre] = v.split("-", 2);
+		return { parts: (core ?? "").split(".").map((n) => Number.parseInt(n, 10) || 0), pre };
+	};
+	const pa = parse(a);
+	const pb = parse(b);
+	for (let i = 0; i < Math.max(pa.parts.length, pb.parts.length); i++) {
+		const diff = (pa.parts[i] ?? 0) - (pb.parts[i] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	if (pa.pre === pb.pre) return 0;
+	if (pa.pre === undefined) return 1;
+	if (pb.pre === undefined) return -1;
+	return pa.pre < pb.pre ? -1 : 1;
 }

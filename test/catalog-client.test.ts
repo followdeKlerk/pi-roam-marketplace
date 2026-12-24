@@ -77,3 +77,18 @@ it("pulls the version out of directory notes, and only from the head", () => {
 	const entries = parseCatalog([{ id: "a.b", name: "B", notes: "v0.2.3. Notes." }]);
 	assert.equal(entries[0]?.version, "0.2.3");
 });
+
+it("extracts checked date, requirements, and compares versions", async () => {
+	const { checkedAtFrom, requirementsFrom, compareVersions } = await import("../catalog-client.ts");
+	assert.equal(
+		checkedAtFrom("GitHub plugin.json manifest x/y/plugin.json (branch main); checked 2026-12-23"),
+		"2026-12-23",
+	);
+	assert.equal(checkedAtFrom(undefined), undefined);
+	assert.equal(requirementsFrom("Does things. Requires pi.secrets.", undefined), "Requires pi.secrets.");
+	assert.equal(requirementsFrom("Does things.", "v0.1.0. Requires an API key."), "Requires an API key.");
+	assert.equal(requirementsFrom("Does things.", "v0.1.0. Verified."), undefined);
+	assert.ok(compareVersions("0.2.0", "0.1.9") > 0);
+	assert.ok(compareVersions("1.0.0", "1.0.0-test.2") > 0);
+	assert.equal(compareVersions("0.5.0", "0.5.0"), 0);
+});

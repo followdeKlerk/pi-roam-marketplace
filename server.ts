@@ -46,6 +46,10 @@ export default defineFacet((host) => {
 					return client.removePlugin(source, ctx.abortSignal);
 				},
 
+				updatePlugin: async ({ source }, ctx) => {
+					return client.updatePlugin(source, ctx.abortSignal);
+				},
+
 				configure: (patch, ctx) => store.set({ thing, patch }, ctx),
 			};
 		},

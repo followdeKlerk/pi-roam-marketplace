@@ -72,6 +72,7 @@ beforeEach(async () => {
 						};
 					},
 					removePlugin: async ({ source }) => ({ ok: true, source, output: "removed" }),
+					updatePlugin: async ({ source }) => ({ ok: true, source, output: "updated" }),
 					configure: async () => null,
 				})),
 			],

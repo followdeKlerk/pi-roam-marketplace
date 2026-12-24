@@ -6,7 +6,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { CatalogPlugin, InstallResult, RemoveResult } from "./contract.ts";
+import { type CatalogPlugin, compareVersions, type InstallResult, type RemoveResult } from "./contract.ts";
+
+export { compareVersions };
 
 const execFileAsync = promisify(execFile);
 
@@ -25,6 +27,7 @@ export interface RawCatalogEntry {
 	readonly author_name?: string;
 	readonly author_github?: string | null;
 	readonly notes?: string | null;
+	readonly verified_source?: string | null;
 }
 
 export interface ParsedCatalogEntry {
@@ -38,6 +41,8 @@ export interface ParsedCatalogEntry {
 	readonly authorGithub?: string;
 	readonly notes?: string;
 	readonly version?: string;
+	readonly checkedAt?: string;
+	readonly requirements?: string;
 }
 
 export type InstallSpec =
@@ -67,6 +72,23 @@ export function versionFromNotes(notes: string): string | undefined {
 	return match?.[1];
 }
 
+/** The directory's verification date ("...; checked 2026-12-23"), as an ISO date, else undefined. */
+export function checkedAtFrom(verifiedSource: string | undefined): string | undefined {
+	if (verifiedSource === undefined) return undefined;
+	const match = /checked (\d{4}-\d{2}-\d{2})/.exec(verifiedSource);
+	return match?.[1];
+}
+
+/** A "Requires ..." sentence from the description or notes, so caveats are visible before installing. */
+export function requirementsFrom(description: string | undefined, notes: string | undefined): string | undefined {
+	for (const text of [description, notes]) {
+		if (text === undefined) continue;
+		const match = /\bRequires .+?(?:\.(?=\s|$)|$)/.exec(text);
+		if (match) return match[0];
+	}
+	return undefined;
+}
+
 /** Parse raw `data/plugins.json` array into normalized entries. */
 export function parseCatalog(raw: unknown): ParsedCatalogEntry[] {
 	const list = Array.isArray(raw) ? (raw as readonly RawCatalogEntry[]) : [];
@@ -81,6 +103,8 @@ export function parseCatalog(raw: unknown): ParsedCatalogEntry[] {
 		const authorGithub = item.author_github?.trim() || undefined;
 		const notes = item.notes?.trim() || undefined;
 		const version = notes === undefined ? undefined : versionFromNotes(notes);
+		const checkedAt = checkedAtFrom(item.verified_source ?? undefined);
+		const requirements = requirementsFrom(item.description, notes);
 		out.push({
 			id,
 			name,
@@ -92,6 +116,8 @@ export function parseCatalog(raw: unknown): ParsedCatalogEntry[] {
 			...(authorGithub !== undefined ? { authorGithub } : {}),
 			...(notes !== undefined ? { notes } : {}),
 			...(version !== undefined ? { version } : {}),
+			...(checkedAt !== undefined ? { checkedAt } : {}),
+			...(requirements !== undefined ? { requirements } : {}),
 		});
 	}
 	return out;
@@ -190,7 +216,7 @@ export class MarketplaceClient {
 			const raw = await readFile(this.cachePath, "utf8");
 			const parsed = JSON.parse(raw) as Partial<DiskCache>;
 			if (
-				parsed.schema === 2 &&
+				parsed.schema === 3 &&
 				parsed.url === url &&
 				typeof parsed.fetchedAt === "number" &&
 				Array.isArray(parsed.entries)
@@ -246,7 +272,7 @@ export class MarketplaceClient {
 			}
 			const json = (await response.json()) as unknown;
 			const entries = parseCatalog(json);
-			const next: DiskCache = { schema: 2, url, fetchedAt: Date.now(), entries };
+			const next: DiskCache = { schema: 3, url, fetchedAt: Date.now(), entries };
 			await this.saveDiskCache(next);
 			return { fetchedAt: next.fetchedAt, entries: next.entries };
 		} catch (error) {
@@ -258,6 +284,26 @@ export class MarketplaceClient {
 			clearTimeout(timeout);
 			signal?.removeEventListener("abort", onAbort);
 		}
+	}
+
+	/** Installed plugin versions from `plugin list` text (its JSON form carries no version). */
+	async listInstalledVersions(signal?: AbortSignal): Promise<Map<string, string>> {
+		const map = new Map<string, string>();
+		try {
+			const { stdout } = await execFileAsync(this.piRoamBin, ["plugin", "list"], {
+				timeout: 20_000,
+				maxBuffer: EXEC_MAX_BUFFER,
+				signal,
+				env: this.childEnv(),
+			});
+			for (const line of stdout.split("\n")) {
+				const match = /^\S+\s+(\S+)\s+.*?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?:\s+\S+)?\s*$/.exec(line.trim());
+				if (match?.[1] && match[2]) map.set(match[1], match[2]);
+			}
+		} catch {
+			// Versions are decoration; browsing works without them.
+		}
+		return map;
 	}
 
 	/** Query currently installed plugin sources on this Pi and map plugin ID → source string. */
@@ -290,16 +336,19 @@ export class MarketplaceClient {
 		force = false,
 		signal?: AbortSignal,
 	): Promise<{ readonly fetchedAt: number; readonly plugins: CatalogPlugin[] }> {
-		const [{ fetchedAt, entries }, installedMap] = await Promise.all([
+		const [{ fetchedAt, entries }, installedMap, installedVersions] = await Promise.all([
 			this.getCatalogEntries(url, refreshHours, force, signal),
 			this.listInstalledMap(signal),
+			this.listInstalledVersions(signal),
 		]);
 		const plugins: CatalogPlugin[] = entries.map((entry) => {
 			const installedSource = installedMap.get(entry.id);
+			const installedVersion = installedVersions.get(entry.id);
 			return {
 				...entry,
 				installed: installedSource !== undefined,
 				...(installedSource !== undefined ? { installedSource } : {}),
+				...(installedVersion !== undefined ? { installedVersion } : {}),
 			};
 		});
 		return { fetchedAt, plugins };
@@ -380,6 +429,25 @@ export class MarketplaceClient {
 			const err = error as { stderr?: string; stdout?: string; message?: string };
 			const detail = (err.stderr || err.stdout || err.message || String(error)).trim().slice(0, 500);
 			throw new Error(`Remove failed for ${cleaned}: ${detail}`);
+		}
+	}
+
+	/** Update an installed plugin source to its latest version. */
+	async updatePlugin(source: string, signal?: AbortSignal): Promise<RemoveResult> {
+		const cleaned = source.trim();
+		if (!cleaned) throw new Error("Missing plugin source to update.");
+		try {
+			const { stdout, stderr } = await execFileAsync(this.piRoamBin, ["plugin", "update", cleaned], {
+				timeout: EXEC_TIMEOUT_MS,
+				maxBuffer: EXEC_MAX_BUFFER,
+				signal,
+				env: this.childEnv(),
+			});
+			return { ok: true, source: cleaned, output: (stdout || stderr).trim() };
+		} catch (error) {
+			const err = error as { stderr?: string; stdout?: string; message?: string };
+			const detail = (err.stderr || err.stdout || err.message || String(error)).trim().slice(0, 500);
+			throw new Error(`Update failed for ${cleaned}: ${detail}`);
 		}
 	}
 }
