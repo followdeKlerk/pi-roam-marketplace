@@ -23,6 +23,15 @@ import {
 import styles from "./marketplace.module.css";
 import { messages } from "./messages.ts";
 import { PREVIEW_ROUTE } from "./plugin.ts";
+import {
+	buildProfile,
+	buildSubmission,
+	MAX_PROFILE_CHARS,
+	parseProfile,
+	planImport,
+	profileToText,
+	type Submission,
+} from "./publish-profile.ts";
 
 export const VIEW_READ = ["catalogUrl", "refreshHours"] as const;
 
@@ -58,6 +67,45 @@ function fallbackGradient(plugin: CatalogPlugin): string {
 	return `linear-gradient(135deg, hsl(${hue} 42% 34%), hsl(${(hue + 48) % 360} 48% 20%))`;
 }
 
+/** Copy text, falling back to a temporary textarea when the clipboard API is unavailable. */
+async function copyText(text: string): Promise<boolean> {
+	try {
+		if (navigator.clipboard?.writeText !== undefined) {
+			await navigator.clipboard.writeText(text);
+			return true;
+		}
+	} catch {
+		// Fall through to the textarea route.
+	}
+	try {
+		const area = document.createElement("textarea");
+		area.value = text;
+		area.style.position = "fixed";
+		area.style.opacity = "0";
+		document.body.appendChild(area);
+		try {
+			area.select();
+			return document.execCommand("copy");
+		} finally {
+			area.remove();
+		}
+	} catch {
+		return false;
+	}
+}
+
+/** Download text as a file via a blob URL that is revoked right after the click. */
+function downloadText(filename: string, text: string): void {
+	const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+	const link = document.createElement("a");
+	link.href = url;
+	link.download = filename;
+	document.body.appendChild(link);
+	link.click();
+	link.remove();
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function checkedAge(checkedAt: string | undefined, label: string): string | undefined {
 	if (checkedAt === undefined) return undefined;
 	const then = Date.parse(checkedAt);
@@ -88,6 +136,33 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		{ readonly currentName: string; readonly done: number; readonly total: number } | undefined
 	>(undefined);
 	const [failedPreviews, setFailedPreviews] = useState<ReadonlySet<string>>(new Set());
+	const [panel, setPanel] = useState<"publish" | "profiles" | undefined>(undefined);
+	const [publishFields, setPublishFields] = useState({
+		name: "",
+		id: "",
+		category: "",
+		description: "",
+		repoUrl: "",
+		installCmd: "",
+		authorName: "",
+		authorGithub: "",
+		version: "",
+	});
+	const [submission, setSubmission] = useState<Submission | undefined>(undefined);
+	const [publishErrors, setPublishErrors] = useState<readonly string[]>([]);
+	const [importText, setImportText] = useState("");
+	const [importError, setImportError] = useState<string | undefined>(undefined);
+	const [importPlanIds, setImportPlanIds] = useState<
+		| {
+				readonly toInstall: readonly string[];
+				readonly alreadyInstalled: readonly string[];
+				readonly unknownIds: readonly string[];
+		  }
+		| undefined
+	>(undefined);
+	const [profileProgress, setProfileProgress] = useState<
+		{ readonly currentName: string; readonly done: number; readonly total: number } | undefined
+	>(undefined);
 
 	const loadCatalog = useEffectEvent(async (refresh: boolean) => {
 		if (read === undefined) return;
@@ -129,6 +204,24 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 			return plugin === undefined ? [] : [plugin];
 		});
 	}, [plugins, collection]);
+	const profileExportText = useMemo(() => profileToText(buildProfile(plugins)), [plugins]);
+	// The reviewed plan is stored as IDs and re-resolved against the current
+	// catalog at render and at confirm time, so installs always use the
+	// catalog's own repoUrl/installCmd, never anything from the import file.
+	const importPlan = useMemo(() => {
+		if (importPlanIds === undefined) return undefined;
+		const byId = new Map(plugins.map((p) => [p.id, p]));
+		const resolve = (ids: readonly string[]) =>
+			ids.flatMap((id) => {
+				const plugin = byId.get(id);
+				return plugin === undefined ? [] : [plugin];
+			});
+		return {
+			toInstall: resolve(importPlanIds.toInstall).filter((p) => !p.installed),
+			alreadyInstalled: resolve(importPlanIds.alreadyInstalled),
+			unknownIds: importPlanIds.unknownIds,
+		};
+	}, [plugins, importPlanIds]);
 	const collectionInstalled = collectionMembers.filter((p) => p.installed).length;
 	const collectionMissing = collection === undefined ? 0 : collection.pluginIds.length - collectionMembers.length;
 
@@ -223,16 +316,17 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		}
 	};
 
-	const handleInstallAll = async () => {
-		if (edit === undefined || busyId !== undefined || installAll !== undefined || collection === undefined) return;
-		const targets = collectionMembers.filter((p) => !p.installed);
-		if (targets.length === 0) return;
-		setStatusNote(undefined);
+	/** Install catalog plugins one by one; one failure never aborts the rest. */
+	const installMany = async (
+		targets: readonly CatalogPlugin[],
+		onProgress: (progress: { currentName: string; done: number; total: number } | undefined) => void,
+	): Promise<{ installed: number; failures: string[] }> => {
 		const failures: string[] = [];
 		let installed = 0;
+		if (edit === undefined) return { installed, failures };
 		for (const [index, plugin] of targets.entries()) {
 			setBusyId(plugin.id);
-			setInstallAll({ currentName: plugin.name, done: index, total: targets.length });
+			onProgress({ currentName: plugin.name, done: index, total: targets.length });
 			const res = await mutateAction.run((ctx) =>
 				edit.installPlugin({ id: plugin.id, repoUrl: plugin.repoUrl, installCmd: plugin.installCmd }, ctx),
 			);
@@ -242,13 +336,84 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 					prev.map((p) => (p.id === plugin.id ? { ...p, installed: true, installedSource: res.value.source } : p)),
 				);
 			} else {
-				// One failure never aborts the rest; it is named in the final summary.
 				failures.push(`${plugin.name}: ${res.kind === "failed" ? res.error : "busy"}`);
 			}
 		}
 		setBusyId(undefined);
-		setInstallAll(undefined);
+		onProgress(undefined);
+		return { installed, failures };
+	};
+
+	const handleInstallAll = async () => {
+		if (edit === undefined || busyId !== undefined || installAll !== undefined || collection === undefined) return;
+		const targets = collectionMembers.filter((p) => !p.installed);
+		if (targets.length === 0) return;
+		setStatusNote(undefined);
+		const { installed, failures } = await installMany(targets, setInstallAll);
 		const summary = `${installed}/${targets.length} ${t("installAllSummary")} ${collection.title}.`;
+		setStatusNote(failures.length === 0 ? summary : `${summary}\n${t("installAllFailed")}:\n${failures.join("\n")}`);
+	};
+
+	const handleGenerateSubmission = () => {
+		const result = buildSubmission(
+			publishFields,
+			categories.map(([cat]) => cat),
+			new Set(plugins.map((p) => p.id)),
+		);
+		if (result.ok) {
+			setSubmission(result.submission);
+			setPublishErrors([]);
+		} else {
+			setSubmission(undefined);
+			setPublishErrors(result.errors);
+		}
+	};
+
+	const handleCopy = async (text: string) => {
+		setStatusNote((await copyText(text)) ? t("copied") : t("copyFailed"));
+	};
+
+	const handleReviewImport = (text: string) => {
+		const parsed = parseProfile(text);
+		if (!parsed.ok) {
+			setImportError(parsed.error);
+			setImportPlanIds(undefined);
+			return;
+		}
+		const plan = planImport(parsed.profile, plugins);
+		setImportError(undefined);
+		setImportPlanIds({
+			toInstall: plan.toInstall.map((p) => p.id),
+			alreadyInstalled: plan.alreadyInstalled.map((p) => p.id),
+			unknownIds: plan.unknownIds,
+		});
+	};
+
+	const handleProfileFile = async (file: File | undefined) => {
+		if (file === undefined) return;
+		if (file.size > MAX_PROFILE_CHARS) {
+			setImportError(t("profileFileTooLarge"));
+			setImportPlanIds(undefined);
+			return;
+		}
+		try {
+			const text = await file.text();
+			setImportText(text);
+			handleReviewImport(text);
+		} catch {
+			setImportError(t("profileFileUnreadable"));
+			setImportPlanIds(undefined);
+		}
+	};
+
+	const handleConfirmImport = async () => {
+		if (edit === undefined || busyId !== undefined || profileProgress !== undefined || importPlan === undefined)
+			return;
+		const targets = importPlan.toInstall;
+		if (targets.length === 0) return;
+		setStatusNote(undefined);
+		const { installed, failures } = await installMany(targets, setProfileProgress);
+		const summary = `${installed}/${targets.length} ${t("profileSummary")}.`;
 		setStatusNote(failures.length === 0 ? summary : `${summary}\n${t("installAllFailed")}:\n${failures.join("\n")}`);
 	};
 
@@ -322,6 +487,26 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 					<span>
 						{t("updatedLabel")} {formatRelativeAge(fetchedAt, t("justNow"), t("never"))} (auto every{" "}
 						{held.data.refreshHours}h)
+					</span>
+					<span className={styles.panelToggles}>
+						<button
+							aria-pressed={panel === "publish"}
+							className={styles.bannerButton}
+							data-marketplace-publish-toggle=""
+							onClick={() => setPanel(panel === "publish" ? undefined : "publish")}
+							type="button"
+						>
+							{t("publishToggle")}
+						</button>
+						<button
+							aria-pressed={panel === "profiles"}
+							className={styles.bannerButton}
+							data-marketplace-profiles-toggle=""
+							onClick={() => setPanel(panel === "profiles" ? undefined : "profiles")}
+							type="button"
+						>
+							{t("profilesToggle")}
+						</button>
 					</span>
 				</div>
 
@@ -443,6 +628,261 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 			</div>
 
 			<div className={styles.scrollArea} data-marketplace-list="">
+				{panel === "publish" ? (
+					<section className={styles.panel} data-marketplace-publish-panel="">
+						<div className={styles.panelHead}>
+							<h2 className={styles.panelTitle}>{t("publishTitle")}</h2>
+							<button className={styles.bannerButton} onClick={() => setPanel(undefined)} type="button">
+								{t("closePanel")}
+							</button>
+						</div>
+						<p className={styles.panelIntro}>{t("publishIntro")}</p>
+						<div className={styles.formGrid}>
+							{(
+								[
+									["name", t("publishName")],
+									["id", t("publishId")],
+									["description", t("publishDescription")],
+									["repoUrl", t("publishRepoUrl")],
+									["installCmd", t("publishInstallCmd")],
+									["authorName", t("publishAuthorName")],
+									["authorGithub", t("publishAuthorGithub")],
+									["version", t("publishVersion")],
+								] as const
+							).map(([field, label]) => (
+								<label className={styles.formField} key={field}>
+									<span>{label}</span>
+									<input
+										className={styles.formInput}
+										data-publish-field={field}
+										onChange={(e) => setPublishFields((prev) => ({ ...prev, [field]: e.target.value }))}
+										type="text"
+										value={publishFields[field]}
+									/>
+								</label>
+							))}
+							<label className={styles.formField}>
+								<span>{t("publishCategory")}</span>
+								<select
+									className={styles.formInput}
+									data-publish-field="category"
+									onChange={(e) => setPublishFields((prev) => ({ ...prev, category: e.target.value }))}
+									value={publishFields.category}
+								>
+									<option value="">—</option>
+									{categories.map(([cat]) => (
+										<option key={cat} value={cat}>
+											{cat}
+										</option>
+									))}
+								</select>
+							</label>
+						</div>
+						<div className={styles.panelActions}>
+							<Button
+								data-marketplace-publish-generate=""
+								density="compact"
+								hierarchy="secondary"
+								onClick={handleGenerateSubmission}
+								type="button"
+							>
+								{t("publishGenerate")}
+							</Button>
+						</div>
+						{publishErrors.length > 0 ? (
+							<ul className={styles.errorList} data-marketplace-publish-errors="">
+								{publishErrors.map((error) => (
+									<li key={error}>{error}</li>
+								))}
+							</ul>
+						) : null}
+						{submission !== undefined ? (
+							<div data-marketplace-publish-result="">
+								<label className={styles.formField}>
+									<span>{t("publishJsonLabel")}</span>
+									<textarea
+										className={styles.codeArea}
+										data-marketplace-publish-json=""
+										readOnly
+										rows={8}
+										value={submission.jsonText}
+									/>
+								</label>
+								<label className={styles.formField}>
+									<span>{t("publishRowLabel")}</span>
+									<textarea
+										className={styles.codeArea}
+										data-marketplace-publish-row=""
+										readOnly
+										rows={3}
+										value={submission.readmeRow}
+									/>
+								</label>
+								<div className={styles.panelActions}>
+									<button
+										className={styles.bannerButton}
+										data-marketplace-publish-copy-json=""
+										onClick={() => void handleCopy(submission.jsonText)}
+										type="button"
+									>
+										{t("publishCopyJson")}
+									</button>
+									<button
+										className={styles.bannerButton}
+										data-marketplace-publish-copy-row=""
+										onClick={() => void handleCopy(submission.readmeRow)}
+										type="button"
+									>
+										{t("publishCopyRow")}
+									</button>
+									<a
+										className={styles.panelLink}
+										data-marketplace-publish-issue=""
+										href={submission.issueUrl}
+										rel="noopener noreferrer"
+										target="_blank"
+									>
+										{t("publishIssueLink")}
+									</a>
+									<a
+										className={styles.panelLink}
+										href={submission.editJsonUrl}
+										rel="noopener noreferrer"
+										target="_blank"
+									>
+										{t("publishEditJson")}
+									</a>
+									<a
+										className={styles.panelLink}
+										href={submission.editReadmeUrl}
+										rel="noopener noreferrer"
+										target="_blank"
+									>
+										{t("publishEditReadme")}
+									</a>
+								</div>
+							</div>
+						) : null}
+					</section>
+				) : null}
+
+				{panel === "profiles" ? (
+					<section className={styles.panel} data-marketplace-profiles-panel="">
+						<div className={styles.panelHead}>
+							<h2 className={styles.panelTitle}>{t("profilesTitle")}</h2>
+							<button className={styles.bannerButton} onClick={() => setPanel(undefined)} type="button">
+								{t("closePanel")}
+							</button>
+						</div>
+						<p className={styles.panelIntro}>{t("profilesIntro")}</p>
+						<label className={styles.formField}>
+							<span>
+								{t("profileExportLabel")} ({installedCount})
+							</span>
+							<textarea
+								className={styles.codeArea}
+								data-marketplace-profile-export=""
+								readOnly
+								rows={6}
+								value={profileExportText}
+							/>
+						</label>
+						{installedCount === 0 ? <p className={styles.panelIntro}>{t("profileNoneInstalled")}</p> : null}
+						<div className={styles.panelActions}>
+							<button
+								className={styles.bannerButton}
+								data-marketplace-profile-copy=""
+								onClick={() => void handleCopy(profileExportText)}
+								type="button"
+							>
+								{t("profileCopy")}
+							</button>
+							<button
+								className={styles.bannerButton}
+								data-marketplace-profile-download=""
+								onClick={() => downloadText("pi-roam-marketplace-profile.json", profileExportText)}
+								type="button"
+							>
+								{t("profileDownload")}
+							</button>
+						</div>
+						<label className={styles.formField}>
+							<span>{t("profileImportLabel")}</span>
+							<textarea
+								className={styles.codeArea}
+								data-marketplace-profile-import=""
+								onChange={(e) => {
+									setImportText(e.target.value);
+									setImportPlanIds(undefined);
+									setImportError(undefined);
+								}}
+								placeholder={t("profileImportPlaceholder")}
+								rows={6}
+								value={importText}
+							/>
+						</label>
+						<div className={styles.panelActions}>
+							<input
+								accept="application/json,.json"
+								data-marketplace-profile-file=""
+								onChange={(e) => void handleProfileFile(e.target.files?.[0])}
+								type="file"
+							/>
+							<Button
+								data-marketplace-profile-review=""
+								density="compact"
+								hierarchy="secondary"
+								onClick={() => handleReviewImport(importText)}
+								type="button"
+							>
+								{t("profileReview")}
+							</Button>
+						</div>
+						{importError !== undefined ? (
+							<p className={styles.errorText} data-marketplace-profile-error="">
+								{importError}
+							</p>
+						) : null}
+						{importPlan !== undefined ? (
+							<div className={styles.planBox} data-marketplace-profile-plan="">
+								<strong>{t("profilePlanTitle")}</strong>
+								<p>
+									{t("profileToInstall")} ({importPlan.toInstall.length}):{" "}
+									{importPlan.toInstall.map((p) => `${p.name} (${p.id})`).join(", ") || "—"}
+								</p>
+								<p>
+									{t("profileAlreadyInstalled")} ({importPlan.alreadyInstalled.length}):{" "}
+									{importPlan.alreadyInstalled.map((p) => `${p.name} (${p.id})`).join(", ") || "—"}
+								</p>
+								<p>
+									{t("profileUnknown")} ({importPlan.unknownIds.length}):{" "}
+									{importPlan.unknownIds.join(", ") || "—"}
+								</p>
+								{profileProgress !== undefined ? (
+									<p data-marketplace-profile-progress="">
+										{t("installingProgress")} {profileProgress.currentName} ({profileProgress.done + 1}/
+										{profileProgress.total})…
+									</p>
+								) : null}
+								{importPlan.toInstall.length === 0 ? (
+									<p>{t("profileNothingToInstall")}</p>
+								) : edit !== undefined ? (
+									<Button
+										data-marketplace-profile-confirm=""
+										density="compact"
+										disabled={busyId !== undefined || profileProgress !== undefined}
+										hierarchy="secondary"
+										onClick={() => void handleConfirmImport()}
+										type="button"
+									>
+										{t("profileConfirm")} ({importPlan.toInstall.length})
+									</Button>
+								) : null}
+							</div>
+						) : null}
+					</section>
+				) : null}
+
 				{catalogAction.pending && plugins.length === 0 ? (
 					<div className={styles.placeholder}>{t("loading")}</div>
 				) : filtered.length === 0 ? (

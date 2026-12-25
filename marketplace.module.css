@@ -423,3 +423,126 @@
 	gap: 2px;
 	min-width: 0;
 }
+
+.panelToggles {
+	display: inline-flex;
+	gap: 6px;
+}
+
+.panel {
+	border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+	border-radius: 10px;
+	background: color-mix(in srgb, currentColor 2.5%, transparent);
+	padding: 14px;
+	margin-bottom: 14px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	min-width: 0;
+}
+
+.panelHead {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.panelTitle {
+	margin: 0;
+	font-size: 1rem;
+	font-weight: 650;
+}
+
+.panelIntro {
+	margin: 0;
+	font-size: 0.82rem;
+	line-height: 1.45;
+	opacity: 0.78;
+	overflow-wrap: anywhere;
+}
+
+.formGrid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+	gap: 10px;
+}
+
+.formField {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 0.8rem;
+	font-weight: 600;
+	min-width: 0;
+}
+
+.formInput {
+	height: 36px;
+	padding: 0 10px;
+	border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+	border-radius: 6px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	font-size: 0.85rem;
+	font-weight: 400;
+	min-width: 0;
+}
+
+.codeArea {
+	padding: 8px 10px;
+	border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+	border-radius: 6px;
+	background: transparent;
+	color: inherit;
+	font-family: ui-monospace, monospace;
+	font-size: 0.76rem;
+	font-weight: 400;
+	line-height: 1.4;
+	resize: vertical;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.panelActions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.panelLink {
+	color: inherit;
+	font-size: 0.82rem;
+	font-weight: 600;
+}
+
+.errorList {
+	margin: 0;
+	padding-left: 18px;
+	font-size: 0.82rem;
+	color: #f87171;
+}
+
+.errorText {
+	margin: 0;
+	font-size: 0.82rem;
+	color: #f87171;
+	overflow-wrap: anywhere;
+}
+
+.planBox {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 10px 12px;
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--color-accent, #0a84ff) 10%, transparent);
+	font-size: 0.82rem;
+	overflow-wrap: anywhere;
+}
+
+.planBox p {
+	margin: 0;
+}

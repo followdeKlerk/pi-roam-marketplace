@@ -1,3 +1,10 @@
+## [0.6.0]
+
+### Added
+
+- Publish your plugin: a form that validates a submission (dot-separated lowercase ID, reserved `pi.`/`earendil.` prefixes refused, https GitHub repository, single install command, existing directory category) and generates the exact `data/plugins.json` entry and README table row for exomoon0/pi-roam-directory, with copy buttons, a pre-filled GitHub issue link, and edit links for both files. Nothing is submitted automatically; the generated entry honestly says the maintainer still has to verify the manifest.
+- Install profiles: export the installed directory plugins (IDs, sources, known versions) as copyable/downloadable JSON, and import a profile by paste or file. Import is size- and count-capped, shows a plan (to install / already installed / unknown IDs) before anything installs, then installs the missing plugins one by one with progress and a failure summary. Only directory-known IDs install, always with the directory's own install command — commands and sources inside an imported file are ignored.
+
 ## [0.5.0]
 
 ### Added
