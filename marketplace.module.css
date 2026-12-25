@@ -60,6 +60,8 @@
 	border-radius: 6px;
 	background: color-mix(in srgb, var(--color-accent, #0a84ff) 14%, transparent);
 	font-size: 0.82rem;
+	white-space: pre-line;
+	overflow-wrap: anywhere;
 }
 
 .scrollArea {
@@ -85,12 +87,63 @@
 .card {
 	display: flex;
 	flex-direction: column;
-	gap: 8px;
-	padding: 14px;
 	border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
 	border-radius: 10px;
 	background: color-mix(in srgb, currentColor 2.5%, transparent);
 	min-width: 0;
+	overflow: hidden;
+}
+
+.cardBody {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 14px;
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.previewTile {
+	aspect-ratio: 16 / 9;
+	width: 100%;
+	flex: 0 0 auto;
+	overflow: hidden;
+	background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.previewImg {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+}
+
+.previewFallback {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+}
+
+.previewFallback::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background:
+		radial-gradient(circle at 85% 15%, rgb(255 255 255 / 14%), transparent 45%),
+		radial-gradient(circle at 10% 90%, rgb(0 0 0 / 18%), transparent 50%);
+}
+
+.previewInitials {
+	position: relative;
+	z-index: 1;
+	font-size: 2.1rem;
+	font-weight: 750;
+	letter-spacing: 0.04em;
+	color: rgb(255 255 255 / 92%);
+	text-shadow: 0 1px 8px rgb(0 0 0 / 35%);
 }
 
 .cardInstalled {
@@ -257,7 +310,7 @@
 		gap: 10px;
 	}
 
-	.card {
+	.cardBody {
 		padding: 12px;
 	}
 }
@@ -323,4 +376,50 @@
 
 .bannerButton:hover {
 	background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.collectionRow {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.collectionChip {
+	padding: 4px 12px;
+	border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+	border-radius: 999px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	font-size: 0.8rem;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.collectionChip:hover {
+	background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.collectionChipActive {
+	background: color-mix(in srgb, var(--color-accent, #0a84ff) 22%, transparent);
+	border-color: color-mix(in srgb, var(--color-accent, #0a84ff) 55%, transparent);
+}
+
+.collectionBanner {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 12px;
+	padding: 9px 12px;
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--color-accent, #0a84ff) 10%, transparent);
+	font-size: 0.82rem;
+}
+
+.collectionBannerText {
+	display: flex;
+	flex: 1 1 260px;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
 }

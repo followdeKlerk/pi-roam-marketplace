@@ -1,3 +1,10 @@
+## [0.5.0]
+
+### Added
+
+- Card preview images: the first suitable screenshot from each plugin repo's README (badges, shields, logos, and tiny images skipped), resolved in the background and cached on disk — images appear from the next catalog load, with a generated initials tile until then and whenever a repo has no suitable image. Images are served through Marketplace's own same-origin preview route (Pi Roam's CSP blocks external images), which only fetches GitHub-hosted images for catalog plugins; README fetches go only to raw.githubusercontent.com URLs derived from the directory's github.com repo links.
+- Collections: curated bundles (Starter pack, Multi-agent toolkit, Look & feel) as filter chips with a banner showing how many are installed, plus "Install all" that installs the missing members one by one and reports any failures by name without stopping the rest.
+
 ## [0.4.0]
 
 ### Added

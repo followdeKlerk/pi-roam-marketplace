@@ -5,3 +5,6 @@ import { plugin } from "@earendil-works/pi-roam/v1";
 
 // The maker of the plugin's names.
 export const marketplacePlugin = plugin("ndk.marketplace");
+
+/** Same-origin route serving card preview images (`GET <route>/<plugin-id>`); Pi Roam's CSP blocks external images. */
+export const PREVIEW_ROUTE = marketplacePlugin.route("preview");

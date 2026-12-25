@@ -169,12 +169,13 @@ it("migrates a schema-3 cache without badging everything, then badges only new I
 		JSON.stringify({ schema: 3, url, fetchedAt: Date.now(), entries: [entry("a.one"), entry("b.two")] }),
 		"utf8",
 	);
-	const client = new MarketplaceClient({ cachePath, piRoamBin: "/nonexistent/pi-roam" });
+	const client = new MarketplaceClient({ cachePath, piRoamBin: "/nonexistent/pi-roam", backgroundPreviews: false });
 	const migrated = await client.getCatalogEntries(url, 12);
 	assert.deepEqual({ ...migrated.seen }, { "a.one": 0, "b.two": 0 });
-	// Migration is persisted as schema 4.
+	assert.deepEqual({ ...migrated.previews }, {});
+	// Migration is persisted as schema 5.
 	const onDisk = JSON.parse(await readFile(cachePath, "utf8")) as { schema: number };
-	assert.equal(onDisk.schema, 4);
+	assert.equal(onDisk.schema, 5);
 
 	const originalFetch = globalThis.fetch;
 	globalThis.fetch = async () =>
@@ -200,4 +201,236 @@ it("migrates a schema-3 cache without badging everything, then badges only new I
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
+});
+
+it("migrates a schema-4 cache to 5 keeping seen, and negative-caches previews", async () => {
+	const { mkdtemp, readFile, writeFile } = await import("node:fs/promises");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { MarketplaceClient, PREVIEW_NEGATIVE_TTL_MS, previewRecordFresh } = await import("../catalog-client.ts");
+	const dir = await mkdtemp(path.join(os.tmpdir(), "mkt-test-"));
+	const cachePath = path.join(dir, "catalog.json");
+	const url = "https://example.test/plugins.json";
+	const now = Date.now();
+	const entry = (id: string, repoUrl: string) => ({
+		id,
+		name: id,
+		category: "Other",
+		description: "",
+		repoUrl,
+		installCmd: "",
+		authorName: "X",
+	});
+	await writeFile(
+		cachePath,
+		JSON.stringify({
+			schema: 4,
+			url,
+			fetchedAt: now,
+			entries: [
+				entry("a.one", "https://github.com/acme/one"),
+				entry("b.two", "https://github.com/acme/two"),
+				entry("c.three", ""),
+			],
+			seen: { "a.one": 0, "b.two": now - 1000, "c.three": 0 },
+		}),
+		"utf8",
+	);
+
+	let readmeFetches = 0;
+	const fetchFn = async (fetchUrl: string) => {
+		readmeFetches++;
+		if (fetchUrl.includes("acme/one")) {
+			return new Response("# One\n\n![Screenshot](shot.png)", { status: 200 });
+		}
+		return new Response("not found", { status: 404 });
+	};
+	const client = new MarketplaceClient({
+		cachePath,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+		fetchFn,
+	});
+	const migrated = await client.getCatalogEntries(url, 12);
+	// Seen-map survives migration untouched, so New badges do not reset.
+	assert.equal(migrated.seen["b.two"], now - 1000);
+	assert.deepEqual({ ...migrated.previews }, {});
+	const onDisk = JSON.parse(await readFile(cachePath, "utf8")) as { schema: number };
+	assert.equal(onDisk.schema, 5);
+
+	// Resolve: one positive, one definitive negative, entry without a repo is skipped.
+	const written = await client.resolveMissingPreviews(url, migrated.entries, now);
+	assert.equal(written, 2);
+	const after = await client.getCatalogEntries(url, 12);
+	assert.equal(after.previews["a.one"]?.url, "https://raw.githubusercontent.com/acme/one/main/shot.png");
+	assert.equal(after.previews["b.two"]?.url, undefined);
+	assert.equal(after.previews["c.three"], undefined);
+
+	// Within TTL nothing refetches — including the negative record.
+	const fetchesBefore = readmeFetches;
+	assert.equal(await client.resolveMissingPreviews(url, after.entries, now + 60_000), 0);
+	assert.equal(readmeFetches, fetchesBefore);
+
+	// After the negative TTL the broken repo is retried; the positive record still holds.
+	assert.equal(
+		previewRecordFresh(after.previews["b.two"], "https://github.com/acme/two", now + PREVIEW_NEGATIVE_TTL_MS + 1),
+		false,
+	);
+	assert.equal(
+		previewRecordFresh(after.previews["a.one"], "https://github.com/acme/one", now + PREVIEW_NEGATIVE_TTL_MS + 1),
+		true,
+	);
+	// A changed repo_url invalidates the record immediately.
+	assert.equal(previewRecordFresh(after.previews["a.one"], "https://github.com/acme/renamed", now), false);
+	// Transient failures use the short TTL.
+	const transient = { checkedAt: now, repoUrl: "https://github.com/acme/two", transient: true };
+	assert.equal(previewRecordFresh(transient, transient.repoUrl, now + 30 * 60 * 1000), true);
+	assert.equal(previewRecordFresh(transient, transient.repoUrl, now + 2 * 60 * 60 * 1000), false);
+
+	// listCatalog surfaces the same-origin preview route on the plugin (the page's CSP
+	// blocks external images, so cards never load the resolved URL directly).
+	const { PREVIEW_ROUTE } = await import("../plugin.ts");
+	const catalog = await client.listCatalog(url, 12);
+	assert.equal(catalog.plugins.find((p) => p.id === "a.one")?.previewUrl, `${PREVIEW_ROUTE}/a.one`);
+	assert.equal(catalog.plugins.find((p) => p.id === "b.two")?.previewUrl, undefined);
+});
+
+it("drops corrupt preview records from the cache file instead of trusting them", async () => {
+	const { mkdtemp, writeFile } = await import("node:fs/promises");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { MarketplaceClient } = await import("../catalog-client.ts");
+	const dir = await mkdtemp(path.join(os.tmpdir(), "mkt-test-"));
+	const cachePath = path.join(dir, "catalog.json");
+	const url = "https://example.test/plugins.json";
+	await writeFile(
+		cachePath,
+		JSON.stringify({
+			schema: 5,
+			url,
+			fetchedAt: Date.now(),
+			entries: [
+				{
+					id: "a.one",
+					name: "A",
+					category: "Other",
+					description: "",
+					repoUrl: "https://github.com/acme/one",
+					installCmd: "",
+					authorName: "X",
+				},
+			],
+			seen: { "a.one": 0 },
+			previews: {
+				"a.one": { url: "javascript:alert(1)", checkedAt: Date.now(), repoUrl: "https://github.com/acme/one" },
+				"b.two": "garbage",
+				"c.three": { url: "https://example.com/shot.png", checkedAt: "soon", repoUrl: "x" },
+			},
+		}),
+		"utf8",
+	);
+	const client = new MarketplaceClient({ cachePath, piRoamBin: "/nonexistent/pi-roam", backgroundPreviews: false });
+	const loaded = await client.getCatalogEntries(url, 12);
+	assert.deepEqual({ ...loaded.previews }, {});
+});
+
+it("serves preview bytes only for cached GitHub-hosted images, with type and size checks", async () => {
+	const { mkdtemp, writeFile } = await import("node:fs/promises");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { MarketplaceClient } = await import("../catalog-client.ts");
+	const { isProxyablePreviewUrl } = await import("../preview-images.ts");
+	assert.equal(isProxyablePreviewUrl("https://raw.githubusercontent.com/a/b/main/shot.png"), true);
+	assert.equal(isProxyablePreviewUrl("https://user-images.githubusercontent.com/1/shot.png"), true);
+	assert.equal(isProxyablePreviewUrl("https://acme.github.io/shot.png"), true);
+	assert.equal(isProxyablePreviewUrl("https://example.com/shot.png"), false);
+	assert.equal(isProxyablePreviewUrl("https://github.com.evil.example/shot.png"), false);
+	assert.equal(isProxyablePreviewUrl("http://raw.githubusercontent.com/a/b/shot.png"), false);
+
+	const dir = await mkdtemp(path.join(os.tmpdir(), "mkt-test-"));
+	const cachePath = path.join(dir, "catalog.json");
+	const url = "https://example.test/plugins.json";
+	const entry = (id: string) => ({
+		id,
+		name: id,
+		category: "Other",
+		description: "",
+		repoUrl: `https://github.com/acme/${id}`,
+		installCmd: "",
+		authorName: "X",
+	});
+	const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+	await writeFile(
+		cachePath,
+		JSON.stringify({
+			schema: 5,
+			url,
+			fetchedAt: Date.now(),
+			entries: [entry("a.one"), entry("b.two"), entry("c.three"), entry("d.four")],
+			seen: {},
+			previews: {
+				"a.one": {
+					url: "https://raw.githubusercontent.com/acme/a.one/main/shot.png",
+					checkedAt: Date.now(),
+					repoUrl: "https://github.com/acme/a.one",
+				},
+				"b.two": {
+					url: "https://example.com/shot.png",
+					checkedAt: Date.now(),
+					repoUrl: "https://github.com/acme/b.two",
+				},
+				"c.three": {
+					url: "https://raw.githubusercontent.com/acme/c.three/main/shot.svg",
+					checkedAt: Date.now(),
+					repoUrl: "https://github.com/acme/c.three",
+				},
+				"d.four": {
+					url: "https://raw.githubusercontent.com/acme/d.four/main/big.png",
+					checkedAt: Date.now(),
+					repoUrl: "https://github.com/acme/d.four",
+				},
+			},
+		}),
+		"utf8",
+	);
+	let fetches = 0;
+	const fetchFn = async (fetchUrl: string) => {
+		fetches++;
+		if (fetchUrl.includes("c.three")) {
+			return new Response("<svg onload=alert(1)>", { status: 200, headers: { "content-type": "image/svg+xml" } });
+		}
+		if (fetchUrl.includes("d.four")) {
+			return new Response(new Uint8Array(4 * 1024 * 1024 + 1), {
+				status: 200,
+				headers: { "content-type": "image/png" },
+			});
+		}
+		return new Response(png, { status: 200, headers: { "content-type": "image/png" } });
+	};
+	const client = new MarketplaceClient({
+		cachePath,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+		fetchFn,
+	});
+	await client.getCatalogEntries(url, 12);
+
+	const image = await client.getPreviewImage("a.one");
+	assert.equal(image?.mime, "image/png");
+	assert.deepEqual([...(image?.bytes ?? [])], [...png]);
+	// Second call is served from the in-memory cache.
+	const fetchesAfterFirst = fetches;
+	await client.getPreviewImage("a.one");
+	assert.equal(fetches, fetchesAfterFirst);
+
+	// Non-GitHub host: never fetched. SVG and oversized: refused. Unknown plugin: refused.
+	assert.equal(await client.getPreviewImage("b.two"), undefined);
+	assert.equal(await client.getPreviewImage("c.three"), undefined);
+	assert.equal(await client.getPreviewImage("d.four"), undefined);
+	assert.equal(await client.getPreviewImage("nope.nope"), undefined);
+
+	// listCatalog only advertises previews the route will actually serve.
+	const catalog = await client.listCatalog(url, 12);
+	assert.ok(catalog.plugins.find((p) => p.id === "a.one")?.previewUrl?.endsWith("/a.one"));
+	assert.equal(catalog.plugins.find((p) => p.id === "b.two")?.previewUrl, undefined);
 });

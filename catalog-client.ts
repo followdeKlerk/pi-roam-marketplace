@@ -7,6 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { type CatalogPlugin, compareVersions, type InstallResult, type RemoveResult } from "./contract.ts";
+import { PREVIEW_ROUTE } from "./plugin.ts";
+import {
+	type FetchFn,
+	isProxyablePreviewUrl,
+	parseRepoUrl,
+	type ReadmeOutcome,
+	resolvePreviewImage,
+} from "./preview-images.ts";
 
 export { compareVersions };
 
@@ -54,6 +62,16 @@ export type InstallSpec =
 			readonly subpath: string;
 	  };
 
+/** One plugin's cached preview-image resolution. No `url` = definitively no suitable image. */
+export interface PreviewRecord {
+	readonly url?: string;
+	readonly checkedAt: number;
+	/** The repo_url this resolution was made for; a changed repo re-resolves. */
+	readonly repoUrl: string;
+	/** Transient failure (offline, 5xx): retry after the short TTL instead of the long one. */
+	readonly transient?: boolean;
+}
+
 interface DiskCache {
 	readonly schema?: number;
 	readonly url: string;
@@ -61,6 +79,112 @@ interface DiskCache {
 	readonly entries: readonly ParsedCatalogEntry[];
 	/** Plugin ID -> when it first appeared in the catalog (ms). 0 = baseline, never badged as new. */
 	readonly seen?: Readonly<Record<string, number>>;
+	/** Plugin ID -> cached preview-image resolution (schema 5). */
+	readonly previews?: Readonly<Record<string, PreviewRecord>>;
+}
+
+const CACHE_SCHEMA = 5;
+/** A resolved preview is trusted for 30 days before a background re-check. */
+export const PREVIEW_POSITIVE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** "No suitable image" is trusted for 7 days, so broken repos are not refetched every load. */
+export const PREVIEW_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Transient failures retry after an hour. */
+export const PREVIEW_TRANSIENT_TTL_MS = 60 * 60 * 1000;
+/** Parallel README fetches while resolving previews in the background. */
+const PREVIEW_CONCURRENCY = 6;
+const PREVIEW_FETCH_TIMEOUT_MS = 10_000;
+const PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
+const PREVIEW_BYTES_CACHE_ENTRIES = 256;
+const PREVIEW_BYTES_CACHE_MAX = 64 * 1024 * 1024;
+/** A failed preview fetch is not retried for 10 minutes. */
+const PREVIEW_FAILURE_TTL_MS = 10 * 60 * 1000;
+
+/** Read a response body up to `maxBytes`, or undefined when it is larger. */
+async function readCapped(response: Response, maxBytes: number): Promise<Uint8Array | undefined> {
+	if (response.body === null) {
+		const buffer = new Uint8Array(await response.arrayBuffer());
+		return buffer.byteLength <= maxBytes ? buffer : undefined;
+	}
+	const reader = response.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > maxBytes) {
+			await reader.cancel().catch(() => undefined);
+			return undefined;
+		}
+		chunks.push(value);
+	}
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return out;
+}
+
+/** Image MIME type from magic bytes (the header alone is not trusted), or undefined. SVG is refused. */
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+	const starts = (...prefix: number[]) => prefix.every((b, i) => bytes[i] === b);
+	if (starts(0x89, 0x50, 0x4e, 0x47)) return "image/png";
+	if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
+	if (starts(0x47, 0x49, 0x46, 0x38)) return "image/gif";
+	if (
+		starts(0x52, 0x49, 0x46, 0x46) &&
+		bytes[8] === 0x57 &&
+		bytes[9] === 0x45 &&
+		bytes[10] === 0x42 &&
+		bytes[11] === 0x50
+	)
+		return "image/webp";
+	if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) return "image/avif";
+	return undefined;
+}
+
+/** True when a cached preview record is still fresh enough to keep without refetching. */
+export function previewRecordFresh(record: PreviewRecord | undefined, repoUrl: string, now: number): boolean {
+	if (record === undefined || record.repoUrl !== repoUrl) return false;
+	const ttl =
+		record.transient === true
+			? PREVIEW_TRANSIENT_TTL_MS
+			: record.url !== undefined
+				? PREVIEW_POSITIVE_TTL_MS
+				: PREVIEW_NEGATIVE_TTL_MS;
+	return record.checkedAt <= now && now - record.checkedAt < ttl;
+}
+
+/** Keep only well-formed preview records from an untrusted cache file. */
+function sanitizePreviews(raw: unknown): Record<string, PreviewRecord> {
+	const previews: Record<string, PreviewRecord> = Object.create(null) as Record<string, PreviewRecord>;
+	if (raw === null || typeof raw !== "object") return previews;
+	for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (value === null || typeof value !== "object") continue;
+		const record = value as Partial<PreviewRecord>;
+		if (typeof record.repoUrl !== "string") continue;
+		if (typeof record.checkedAt !== "number" || !Number.isFinite(record.checkedAt) || record.checkedAt < 0) continue;
+		let url: string | undefined;
+		if (record.url !== undefined) {
+			if (typeof record.url !== "string") continue;
+			try {
+				const parsed = new URL(record.url);
+				if (parsed.protocol !== "https:") continue;
+				url = parsed.toString();
+			} catch {
+				continue;
+			}
+		}
+		previews[id] = {
+			...(url !== undefined ? { url } : {}),
+			checkedAt: record.checkedAt,
+			repoUrl: record.repoUrl,
+			...(record.transient === true ? { transient: true } : {}),
+		};
+	}
+	return previews;
 }
 
 /** How long a plugin keeps its "New" badge after first appearing in the catalog. */
@@ -226,12 +350,27 @@ export class MarketplaceClient {
 	readonly piRoamBin: string;
 	readonly cachePath: string;
 	readonly clonesDir: string;
+	readonly #fetchFn: FetchFn;
+	readonly #backgroundPreviews: boolean;
 	#memoryCache: DiskCache | undefined;
+	#previewRun: Promise<void> | undefined;
+	readonly #previewBytes = new Map<
+		string,
+		{ readonly url: string; readonly at: number; readonly bytes?: Uint8Array; readonly mime?: string }
+	>();
 
-	constructor(options?: { readonly piRoamBin?: string; readonly cachePath?: string; readonly clonesDir?: string }) {
+	constructor(options?: {
+		readonly piRoamBin?: string;
+		readonly cachePath?: string;
+		readonly clonesDir?: string;
+		readonly fetchFn?: FetchFn;
+		readonly backgroundPreviews?: boolean;
+	}) {
 		this.piRoamBin = options?.piRoamBin ?? resolvePiRoamBin();
 		this.cachePath = options?.cachePath ?? defaultCachePath();
 		this.clonesDir = options?.clonesDir ?? defaultClonesDir();
+		this.#fetchFn = options?.fetchFn ?? ((url, init) => fetch(url, init));
+		this.#backgroundPreviews = options?.backgroundPreviews ?? true;
 	}
 
 	private childEnv(): NodeJS.ProcessEnv {
@@ -249,22 +388,33 @@ export class MarketplaceClient {
 			const raw = await readFile(this.cachePath, "utf8");
 			const parsed = JSON.parse(raw) as Partial<DiskCache>;
 			if (
-				(parsed.schema === 3 || parsed.schema === 4) &&
+				(parsed.schema === 3 || parsed.schema === 4 || parsed.schema === CACHE_SCHEMA) &&
 				parsed.url === url &&
 				typeof parsed.fetchedAt === "number" &&
 				Array.isArray(parsed.entries)
 			) {
 				const entries = parsed.entries as ParsedCatalogEntry[];
 				const seen: Record<string, number> = Object.create(null) as Record<string, number>;
-				if (parsed.schema === 4 && parsed.seen !== null && typeof parsed.seen === "object") {
+				if (parsed.schema >= 4 && parsed.seen !== null && typeof parsed.seen === "object") {
 					for (const [id, stamp] of Object.entries(parsed.seen)) {
 						if (typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0) seen[id] = stamp;
 					}
 				} else {
 					Object.assign(seen, mergeSeen(undefined, entries, parsed.fetchedAt));
 				}
-				this.#memoryCache = { schema: 4, url: parsed.url, fetchedAt: parsed.fetchedAt, entries, seen };
-				if (parsed.schema === 3) await this.saveDiskCache(this.#memoryCache);
+				// Schema 5 adds preview records; older caches migrate with an empty map,
+				// keeping the seen-map (and its New badges) exactly as it was.
+				const previews =
+					parsed.schema === CACHE_SCHEMA ? sanitizePreviews(parsed.previews) : sanitizePreviews(undefined);
+				this.#memoryCache = {
+					schema: CACHE_SCHEMA,
+					url: parsed.url,
+					fetchedAt: parsed.fetchedAt,
+					entries,
+					seen,
+					previews,
+				};
+				if (parsed.schema !== CACHE_SCHEMA) await this.saveDiskCache(this.#memoryCache);
 				return this.#memoryCache;
 			}
 		} catch {
@@ -293,11 +443,19 @@ export class MarketplaceClient {
 		readonly fetchedAt: number;
 		readonly entries: readonly ParsedCatalogEntry[];
 		readonly seen: Readonly<Record<string, number>>;
+		readonly previews: Readonly<Record<string, PreviewRecord>>;
 	}> {
 		const ttlMs = Math.max(1, refreshHours) * 60 * 60 * 1000;
 		const cached = await this.loadDiskCache(url);
+		const fromCache = (cache: DiskCache) => ({
+			fetchedAt: cache.fetchedAt,
+			entries: cache.entries,
+			seen: cache.seen ?? {},
+			previews: cache.previews ?? {},
+		});
 		if (!force && cached && Date.now() - cached.fetchedAt < ttlMs) {
-			return { fetchedAt: cached.fetchedAt, entries: cached.entries, seen: cached.seen ?? {} };
+			this.#kickPreviewResolution(url, cached.entries);
+			return fromCache(cached);
 		}
 
 		const controller = new AbortController();
@@ -306,7 +464,7 @@ export class MarketplaceClient {
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		try {
-			const response = await fetch(url, {
+			const response = await this.#fetchFn(url, {
 				headers: { Accept: "application/json" },
 				signal: controller.signal,
 			});
@@ -317,22 +475,106 @@ export class MarketplaceClient {
 			const entries = parseCatalog(json);
 			if (entries.length === 0 && cached !== undefined && cached.entries.length > 0) {
 				// A broken/empty directory response must not blank a working catalog.
-				return { fetchedAt: cached.fetchedAt, entries: cached.entries, seen: cached.seen ?? {} };
+				this.#kickPreviewResolution(url, cached.entries);
+				return fromCache(cached);
 			}
 			const now = Date.now();
 			const seen = mergeSeen(cached?.seen, entries, now);
-			const next: DiskCache = { schema: 4, url, fetchedAt: now, entries, seen };
+			// Keep preview records for plugins still in the catalog with the same repo;
+			// anything else re-resolves in the background.
+			const previews: Record<string, PreviewRecord> = Object.create(null) as Record<string, PreviewRecord>;
+			for (const entry of entries) {
+				const record = cached?.previews?.[entry.id];
+				if (record !== undefined && record.repoUrl === entry.repoUrl) previews[entry.id] = record;
+			}
+			const next: DiskCache = { schema: CACHE_SCHEMA, url, fetchedAt: now, entries, seen, previews };
 			await this.saveDiskCache(next);
-			return { fetchedAt: next.fetchedAt, entries: next.entries, seen };
+			this.#kickPreviewResolution(url, entries);
+			return { fetchedAt: next.fetchedAt, entries: next.entries, seen, previews };
 		} catch (error) {
 			if (!force && cached) {
-				return { fetchedAt: cached.fetchedAt, entries: cached.entries, seen: cached.seen ?? {} };
+				this.#kickPreviewResolution(url, cached.entries);
+				return fromCache(cached);
 			}
 			throw error;
 		} finally {
 			clearTimeout(timeout);
 			signal?.removeEventListener("abort", onAbort);
 		}
+	}
+
+	/** Start background preview resolution if enabled and not already running. Never blocks the catalog. */
+	#kickPreviewResolution(url: string, entries: readonly ParsedCatalogEntry[]): void {
+		if (!this.#backgroundPreviews || this.#previewRun !== undefined) return;
+		this.#previewRun = this.resolveMissingPreviews(url, entries)
+			.then(() => undefined)
+			.catch(() => undefined)
+			.finally(() => {
+				this.#previewRun = undefined;
+			});
+	}
+
+	/**
+	 * Resolve preview images for entries without a fresh cached record, with bounded
+	 * concurrency, and persist the results. Images appear on the next catalog load.
+	 * Returns how many records were written. Stops early if GitHub rate-limits us.
+	 */
+	async resolveMissingPreviews(
+		url: string,
+		entries: readonly ParsedCatalogEntry[],
+		now: number = Date.now(),
+	): Promise<number> {
+		const cached = await this.loadDiskCache(url);
+		const existing = cached?.previews ?? {};
+		const pending = entries.filter(
+			(entry) =>
+				parseRepoUrl(entry.repoUrl) !== undefined && !previewRecordFresh(existing[entry.id], entry.repoUrl, now),
+		);
+		if (pending.length === 0) return 0;
+
+		const readmeCache = new Map<string, Promise<ReadmeOutcome>>();
+		const resolved: Record<string, PreviewRecord> = Object.create(null) as Record<string, PreviewRecord>;
+		let rateLimited = false;
+		let cursor = 0;
+		const worker = async (): Promise<void> => {
+			while (!rateLimited && cursor < pending.length) {
+				const entry = pending[cursor++];
+				if (entry === undefined) break;
+				const result = await resolvePreviewImage(entry.repoUrl, this.#fetchFn, readmeCache);
+				if (result.rateLimited === true) {
+					rateLimited = true;
+					break;
+				}
+				resolved[entry.id] = {
+					...(result.url !== undefined ? { url: result.url } : {}),
+					checkedAt: now,
+					repoUrl: entry.repoUrl,
+					...(result.definitive ? {} : { transient: true }),
+				};
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(PREVIEW_CONCURRENCY, pending.length) }, () => worker()));
+		if (rateLimited) {
+			// Back off for an hour instead of re-bursting on the next catalog load.
+			for (const entry of pending) {
+				resolved[entry.id] ??= { checkedAt: now, repoUrl: entry.repoUrl, transient: true };
+			}
+		}
+		const written = Object.keys(resolved).length;
+		if (written === 0) return 0;
+
+		// Merge into the current cache state, not the snapshot we started from, so a catalog
+		// refresh that landed meanwhile keeps its entries and seen-map.
+		const current = this.#memoryCache;
+		if (current === undefined || current.url !== url) return 0;
+		const currentIds = new Set(current.entries.map((e) => e.id));
+		const previews: Record<string, PreviewRecord> = Object.create(null) as Record<string, PreviewRecord>;
+		Object.assign(previews, current.previews ?? {});
+		for (const [id, record] of Object.entries(resolved)) {
+			if (currentIds.has(id)) previews[id] = record;
+		}
+		await this.saveDiskCache({ ...current, schema: CACHE_SCHEMA, previews });
+		return written;
 	}
 
 	/** Installed plugin versions from `plugin list` text (its JSON form carries no version). */
@@ -385,7 +627,7 @@ export class MarketplaceClient {
 		force = false,
 		signal?: AbortSignal,
 	): Promise<{ readonly fetchedAt: number; readonly plugins: CatalogPlugin[] }> {
-		const [{ fetchedAt, entries, seen }, installedMap, installedVersions] = await Promise.all([
+		const [{ fetchedAt, entries, seen, previews }, installedMap, installedVersions] = await Promise.all([
 			this.getCatalogEntries(url, refreshHours, force, signal),
 			this.listInstalledMap(signal),
 			this.listInstalledVersions(signal),
@@ -393,15 +635,82 @@ export class MarketplaceClient {
 		const plugins: CatalogPlugin[] = entries.map((entry) => {
 			const installedSource = installedMap.get(entry.id);
 			const installedVersion = installedVersions.get(entry.id);
+			const preview = previews[entry.id];
+			// The page's CSP blocks external images, so cards load previews from our own route.
+			const previewUrl =
+				preview?.url !== undefined && preview.repoUrl === entry.repoUrl && isProxyablePreviewUrl(preview.url)
+					? `${PREVIEW_ROUTE}/${encodeURIComponent(entry.id)}`
+					: undefined;
 			return {
 				...entry,
 				isNew: isNewArrival(seen[entry.id], Date.now()),
 				installed: installedSource !== undefined,
 				...(installedSource !== undefined ? { installedSource } : {}),
 				...(installedVersion !== undefined ? { installedVersion } : {}),
+				...(previewUrl !== undefined ? { previewUrl } : {}),
 			};
 		});
 		return { fetchedAt, plugins };
+	}
+
+	/**
+	 * Preview image bytes for one plugin, for the same-origin preview route. Only URLs the
+	 * background resolver cached for a catalog plugin are fetched, only from GitHub hosts,
+	 * with size/type checks; anything else answers undefined (the card shows its fallback).
+	 */
+	async getPreviewImage(pluginId: string): Promise<{ readonly bytes: Uint8Array; readonly mime: string } | undefined> {
+		const cached = this.#memoryCache;
+		const record = cached?.previews?.[pluginId];
+		const entry = cached?.entries.find((e) => e.id === pluginId);
+		if (record?.url === undefined || entry === undefined || record.repoUrl !== entry.repoUrl) return undefined;
+		if (!isProxyablePreviewUrl(record.url)) return undefined;
+
+		const hit = this.#previewBytes.get(pluginId);
+		if (hit !== undefined && hit.url === record.url) {
+			if (hit.bytes === undefined && Date.now() - hit.at < PREVIEW_FAILURE_TTL_MS) return undefined;
+			if (hit.bytes !== undefined && hit.mime !== undefined) return { bytes: hit.bytes, mime: hit.mime };
+		}
+
+		const fail = (): undefined => {
+			this.#rememberPreview(pluginId, { url: record.url ?? "", at: Date.now() });
+			return undefined;
+		};
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), PREVIEW_FETCH_TIMEOUT_MS);
+		try {
+			const response = await this.#fetchFn(record.url, { signal: controller.signal, redirect: "follow" });
+			if (!response.ok) return fail();
+			// Redirects must stay on the allowlisted GitHub hosts too.
+			if (response.url !== "" && !isProxyablePreviewUrl(response.url)) return fail();
+			const contentType = response.headers.get("content-type") ?? "";
+			if (!contentType.startsWith("image/") || contentType.includes("svg")) return fail();
+			const bytes = await readCapped(response, PREVIEW_MAX_BYTES);
+			if (bytes === undefined) return fail();
+			const mime = sniffImageMime(bytes);
+			if (mime === undefined) return fail();
+			this.#rememberPreview(pluginId, { url: record.url, at: Date.now(), bytes, mime });
+			return { bytes, mime };
+		} catch {
+			return fail();
+		} finally {
+			clearTimeout(timeout);
+		}
+	}
+
+	#rememberPreview(
+		pluginId: string,
+		value: { readonly url: string; readonly at: number; readonly bytes?: Uint8Array; readonly mime?: string },
+	): void {
+		this.#previewBytes.delete(pluginId);
+		this.#previewBytes.set(pluginId, value);
+		let totalBytes = 0;
+		for (const cached of this.#previewBytes.values()) totalBytes += cached.bytes?.byteLength ?? 0;
+		while (this.#previewBytes.size > PREVIEW_BYTES_CACHE_ENTRIES || totalBytes > PREVIEW_BYTES_CACHE_MAX) {
+			const oldest = this.#previewBytes.keys().next().value;
+			if (oldest === undefined) break;
+			totalBytes -= this.#previewBytes.get(oldest)?.bytes?.byteLength ?? 0;
+			this.#previewBytes.delete(oldest);
+		}
 	}
 
 	/** Install a catalog plugin (cloning monorepos automatically when needed). */

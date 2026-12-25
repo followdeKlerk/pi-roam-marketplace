@@ -11,6 +11,7 @@ import {
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { COLLECTIONS, collectionById } from "./collections.ts";
 import {
 	authorKey,
 	type CatalogPlugin,
@@ -21,6 +22,7 @@ import {
 } from "./contract.ts";
 import styles from "./marketplace.module.css";
 import { messages } from "./messages.ts";
+import { PREVIEW_ROUTE } from "./plugin.ts";
 
 export const VIEW_READ = ["catalogUrl", "refreshHours"] as const;
 
@@ -39,6 +41,21 @@ function formatRelativeAge(fetchedAt: number | undefined, justNow: string, never
 	if (hours < 24) return `${hours}h ago`;
 	const days = Math.floor(hours / 24);
 	return `${days}d ago`;
+}
+
+/** Initials for the generated preview fallback: first letters of the first two name words. */
+function initialsOf(name: string): string {
+	const words = name.split(/[^A-Za-z0-9]+/).filter((w) => w.length > 0);
+	const letters = words.slice(0, 2).map((w) => (w[0] ?? "").toUpperCase());
+	return letters.join("") || "?";
+}
+
+/** Deterministic dark-friendly gradient for the preview fallback, seeded by plugin ID + category. */
+function fallbackGradient(plugin: CatalogPlugin): string {
+	let hash = 0;
+	for (const ch of `${plugin.id}|${plugin.category}`) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+	const hue = hash % 360;
+	return `linear-gradient(135deg, hsl(${hue} 42% 34%), hsl(${(hue + 48) % 360} 48% 20%))`;
 }
 
 function checkedAge(checkedAt: string | undefined, label: string): string | undefined {
@@ -66,6 +83,11 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 	const [author, setAuthor] = useState<
 		{ readonly key: string; readonly name: string; readonly github?: string } | undefined
 	>(undefined);
+	const [collectionId, setCollectionId] = useState<string | undefined>(undefined);
+	const [installAll, setInstallAll] = useState<
+		{ readonly currentName: string; readonly done: number; readonly total: number } | undefined
+	>(undefined);
+	const [failedPreviews, setFailedPreviews] = useState<ReadonlySet<string>>(new Set());
 
 	const loadCatalog = useEffectEvent(async (refresh: boolean) => {
 		if (read === undefined) return;
@@ -98,10 +120,23 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		() => (author === undefined ? 0 : plugins.filter((p) => authorKey(p) === author.key).length),
 		[plugins, author],
 	);
+	const collection = collectionById(collectionId);
+	const collectionMembers = useMemo(() => {
+		if (collection === undefined) return [];
+		const byId = new Map(plugins.map((p) => [p.id, p]));
+		return collection.pluginIds.flatMap((id) => {
+			const plugin = byId.get(id);
+			return plugin === undefined ? [] : [plugin];
+		});
+	}, [plugins, collection]);
+	const collectionInstalled = collectionMembers.filter((p) => p.installed).length;
+	const collectionMissing = collection === undefined ? 0 : collection.pluginIds.length - collectionMembers.length;
 
 	const filtered = useMemo(() => {
 		const q = query.trim().toLowerCase();
+		const memberIds = collection === undefined ? undefined : new Set(collection.pluginIds);
 		const matches = plugins.filter((p) => {
+			if (memberIds !== undefined && !memberIds.has(p.id)) return false;
 			if (author !== undefined && authorKey(p) !== author.key) return false;
 			if (category === INSTALLED_CATEGORY && !p.installed) return false;
 			if (category === UPDATES_CATEGORY && !hasUpdate(p)) return false;
@@ -127,7 +162,10 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 			);
 		});
 		const sorted = [...matches];
-		if (sort === "name") sorted.sort((a, b) => a.name.localeCompare(b.name));
+		if (sort === "catalog" && collection !== undefined) {
+			const order = new Map(collection.pluginIds.map((id, index) => [id, index]));
+			sorted.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+		} else if (sort === "name") sorted.sort((a, b) => a.name.localeCompare(b.name));
 		else if (sort === "version")
 			sorted.sort(
 				(a, b) => compareVersions(b.version ?? "0.0.0", a.version ?? "0.0.0") || a.name.localeCompare(b.name),
@@ -135,7 +173,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		else if (sort === "installed")
 			sorted.sort((a, b) => Number(b.installed) - Number(a.installed) || a.name.localeCompare(b.name));
 		return sorted;
-	}, [plugins, query, category, sort, author]);
+	}, [plugins, query, category, sort, author, collection]);
 
 	if (read === undefined) return null;
 
@@ -183,6 +221,35 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 			setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? { ...p, installedVersion: p.version } : p)));
 			setStatusNote(`${plugin.name}: ${t("updateSuccess")}`);
 		}
+	};
+
+	const handleInstallAll = async () => {
+		if (edit === undefined || busyId !== undefined || installAll !== undefined || collection === undefined) return;
+		const targets = collectionMembers.filter((p) => !p.installed);
+		if (targets.length === 0) return;
+		setStatusNote(undefined);
+		const failures: string[] = [];
+		let installed = 0;
+		for (const [index, plugin] of targets.entries()) {
+			setBusyId(plugin.id);
+			setInstallAll({ currentName: plugin.name, done: index, total: targets.length });
+			const res = await mutateAction.run((ctx) =>
+				edit.installPlugin({ id: plugin.id, repoUrl: plugin.repoUrl, installCmd: plugin.installCmd }, ctx),
+			);
+			if (res.kind === "done") {
+				installed++;
+				setPlugins((prev) =>
+					prev.map((p) => (p.id === plugin.id ? { ...p, installed: true, installedSource: res.value.source } : p)),
+				);
+			} else {
+				// One failure never aborts the rest; it is named in the final summary.
+				failures.push(`${plugin.name}: ${res.kind === "failed" ? res.error : "busy"}`);
+			}
+		}
+		setBusyId(undefined);
+		setInstallAll(undefined);
+		const summary = `${installed}/${targets.length} ${t("installAllSummary")} ${collection.title}.`;
+		setStatusNote(failures.length === 0 ? summary : `${summary}\n${t("installAllFailed")}:\n${failures.join("\n")}`);
 	};
 
 	return (
@@ -258,6 +325,78 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 					</span>
 				</div>
 
+				<div className={styles.collectionRow} data-marketplace-collections="">
+					<button
+						aria-pressed={collection === undefined}
+						className={`${styles.collectionChip} ${collection === undefined ? styles.collectionChipActive : ""}`}
+						data-marketplace-collection="__all__"
+						onClick={() => setCollectionId(undefined)}
+						type="button"
+					>
+						{t("allPlugins")}
+					</button>
+					{COLLECTIONS.map((c) => {
+						const present = c.pluginIds.filter((id) => plugins.some((p) => p.id === id)).length;
+						return (
+							<button
+								aria-pressed={collectionId === c.id}
+								className={`${styles.collectionChip} ${collectionId === c.id ? styles.collectionChipActive : ""}`}
+								data-marketplace-collection={c.id}
+								key={c.id}
+								onClick={() => setCollectionId(collectionId === c.id ? undefined : c.id)}
+								type="button"
+							>
+								{c.title} ({present})
+							</button>
+						);
+					})}
+				</div>
+
+				{collection !== undefined ? (
+					<div className={styles.collectionBanner} data-marketplace-collection-banner="">
+						<div className={styles.collectionBannerText}>
+							<strong>{collection.title}</strong>
+							<span>{collection.blurb}</span>
+							<span>
+								{collectionInstalled}/{collectionMembers.length} {t("collectionInstalled")}
+								{collectionMissing > 0
+									? ` · ${collectionMissing} ${collectionMissing === 1 ? t("collectionMissingOne") : t("collectionMissing")}`
+									: ""}
+							</span>
+							{installAll !== undefined ? (
+								<span data-marketplace-install-all-progress="">
+									{t("installingProgress")} {installAll.currentName} ({installAll.done + 1}/{installAll.total}
+									)…
+								</span>
+							) : null}
+						</div>
+						{edit !== undefined ? (
+							<Button
+								data-marketplace-install-all=""
+								density="compact"
+								disabled={
+									busyId !== undefined ||
+									installAll !== undefined ||
+									collectionMembers.every((p) => p.installed)
+								}
+								hierarchy="secondary"
+								onClick={() => void handleInstallAll()}
+								type="button"
+							>
+								{collectionMembers.every((p) => p.installed) ? t("allInstalled") : t("installAll")}
+							</Button>
+						) : null}
+						<button
+							className={styles.bannerButton}
+							data-marketplace-clear-collection=""
+							onClick={() => setCollectionId(undefined)}
+							type="button"
+						>
+							{t("showAll")}
+						</button>
+					</div>
+				) : null}
+
 				{updateCount > 0 && category !== UPDATES_CATEGORY ? (
 					<div className={styles.updateBanner} data-marketplace-updates-banner="">
 						<span>
@@ -319,119 +458,149 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 									data-marketplace-plugin={plugin.id}
 									key={plugin.id}
 								>
-									<div className={styles.cardTop}>
-										<div className={styles.cardTitleGroup}>
-											<h3 className={styles.cardTitle}>{plugin.name}</h3>
-											<code className={styles.cardId}>{plugin.id}</code>
-										</div>
-										{updateAvailable ? (
-											<span className={styles.updateBadge} data-marketplace-update-badge="">
-												<span>
-													v{plugin.installedVersion} → v{plugin.version} {t("updateAvailable")}
-												</span>
-											</span>
-										) : plugin.installed ? (
-											<span className={styles.installedBadge} data-marketplace-installed-badge="">
-												<CheckIcon size={14} />
-												<span>{t("installed")}</span>
-											</span>
-										) : null}
-									</div>
-
-									<div className={styles.cardMeta}>
-										{plugin.isNew ? (
-											<span className={styles.newBadge} data-marketplace-new-badge="">
-												{t("newBadge")}
-											</span>
-										) : null}
-										{plugin.version !== undefined ? (
-											<span className={styles.versionBadge} data-marketplace-version={plugin.version}>
-												v{plugin.version}
-											</span>
-										) : null}
-										<span className={styles.categoryTag}>{plugin.category}</span>
-										<button
-											className={styles.authorButton}
-											data-marketplace-author={authorKey(plugin)}
-											onClick={() =>
-												setAuthor({
-													key: authorKey(plugin),
-													name: plugin.authorName,
-													...(plugin.authorGithub !== undefined ? { github: plugin.authorGithub } : {}),
-												})
-											}
-											type="button"
-										>
-											{t("byAuthor")} {plugin.authorName}
-										</button>
-										{checkedAge(plugin.checkedAt, t("checkedLabel")) !== undefined ? (
-											<span className={styles.checkedText}>
-												{checkedAge(plugin.checkedAt, t("checkedLabel"))}
-											</span>
-										) : null}
-									</div>
-
-									<p className={styles.cardDesc}>{plugin.description}</p>
-									{plugin.requirements !== undefined ? (
-										<p className={styles.requirementsText} data-marketplace-requirements="">
-											⚠ {plugin.requirements}
-										</p>
-									) : null}
-
-									<div className={styles.cardFooter}>
-										{plugin.repoUrl ? (
-											<a
-												className={styles.repoLink}
-												href={plugin.repoUrl}
-												rel="noopener noreferrer"
-												target="_blank"
-											>
-												<span>{t("github")}</span>
-												<OpenInNewIcon size={14} />
-											</a>
+									<div className={styles.previewTile} data-marketplace-preview={plugin.id}>
+										{plugin.previewUrl?.startsWith(`${PREVIEW_ROUTE}/`) === true &&
+										!failedPreviews.has(plugin.id) ? (
+											<img
+												alt={`${plugin.name} ${t("previewAlt")}`}
+												className={styles.previewImg}
+												data-marketplace-preview-img=""
+												loading="lazy"
+												onError={() =>
+													setFailedPreviews((prev) => {
+														const next = new Set(prev);
+														next.add(plugin.id);
+														return next;
+													})
+												}
+												src={plugin.previewUrl}
+											/>
 										) : (
-											<span />
+											<div
+												aria-hidden="true"
+												className={styles.previewFallback}
+												data-marketplace-preview-fallback=""
+												style={{ background: fallbackGradient(plugin) }}
+											>
+												<span className={styles.previewInitials}>{initialsOf(plugin.name)}</span>
+											</div>
 										)}
+									</div>
+									<div className={styles.cardBody}>
+										<div className={styles.cardTop}>
+											<div className={styles.cardTitleGroup}>
+												<h3 className={styles.cardTitle}>{plugin.name}</h3>
+												<code className={styles.cardId}>{plugin.id}</code>
+											</div>
+											{updateAvailable ? (
+												<span className={styles.updateBadge} data-marketplace-update-badge="">
+													<span>
+														v{plugin.installedVersion} → v{plugin.version} {t("updateAvailable")}
+													</span>
+												</span>
+											) : plugin.installed ? (
+												<span className={styles.installedBadge} data-marketplace-installed-badge="">
+													<CheckIcon size={14} />
+													<span>{t("installed")}</span>
+												</span>
+											) : null}
+										</div>
 
-										{edit !== undefined ? (
-											plugin.installed ? (
-												<>
-													{updateAvailable ? (
+										<div className={styles.cardMeta}>
+											{plugin.isNew ? (
+												<span className={styles.newBadge} data-marketplace-new-badge="">
+													{t("newBadge")}
+												</span>
+											) : null}
+											{plugin.version !== undefined ? (
+												<span className={styles.versionBadge} data-marketplace-version={plugin.version}>
+													v{plugin.version}
+												</span>
+											) : null}
+											<span className={styles.categoryTag}>{plugin.category}</span>
+											<button
+												className={styles.authorButton}
+												data-marketplace-author={authorKey(plugin)}
+												onClick={() =>
+													setAuthor({
+														key: authorKey(plugin),
+														name: plugin.authorName,
+														...(plugin.authorGithub !== undefined ? { github: plugin.authorGithub } : {}),
+													})
+												}
+												type="button"
+											>
+												{t("byAuthor")} {plugin.authorName}
+											</button>
+											{checkedAge(plugin.checkedAt, t("checkedLabel")) !== undefined ? (
+												<span className={styles.checkedText}>
+													{checkedAge(plugin.checkedAt, t("checkedLabel"))}
+												</span>
+											) : null}
+										</div>
+
+										<p className={styles.cardDesc}>{plugin.description}</p>
+										{plugin.requirements !== undefined ? (
+											<p className={styles.requirementsText} data-marketplace-requirements="">
+												⚠ {plugin.requirements}
+											</p>
+										) : null}
+
+										<div className={styles.cardFooter}>
+											{plugin.repoUrl ? (
+												<a
+													className={styles.repoLink}
+													href={plugin.repoUrl}
+													rel="noopener noreferrer"
+													target="_blank"
+												>
+													<span>{t("github")}</span>
+													<OpenInNewIcon size={14} />
+												</a>
+											) : (
+												<span />
+											)}
+
+											{edit !== undefined ? (
+												plugin.installed ? (
+													<>
+														{updateAvailable ? (
+															<Button
+																data-marketplace-update={plugin.id}
+																density="compact"
+																disabled={busyId !== undefined || !plugin.installedSource}
+																hierarchy="secondary"
+																onClick={() => void handleUpdate(plugin)}
+																type="button"
+															>
+																{isBusy ? t("updating") : t("update")}
+															</Button>
+														) : null}
 														<Button
-															data-marketplace-update={plugin.id}
+															data-marketplace-remove={plugin.id}
 															density="compact"
 															disabled={busyId !== undefined || !plugin.installedSource}
-															hierarchy="secondary"
-															onClick={() => void handleUpdate(plugin)}
+															hierarchy="tertiary"
+															onClick={() => void handleRemove(plugin)}
 															type="button"
 														>
-															{isBusy ? t("updating") : t("update")}
+															{isBusy ? t("removing") : t("remove")}
 														</Button>
-													) : null}
+													</>
+												) : (
 													<Button
-														data-marketplace-remove={plugin.id}
+														data-marketplace-install={plugin.id}
 														density="compact"
-														disabled={busyId !== undefined || !plugin.installedSource}
-														hierarchy="tertiary"
-														onClick={() => void handleRemove(plugin)}
+														disabled={busyId !== undefined}
+														hierarchy="secondary"
+														onClick={() => void handleInstall(plugin)}
 														type="button"
 													>
-														{isBusy ? t("removing") : t("remove")}
+														{isBusy ? t("installing") : t("install")}
 													</Button>
-												</>
-											) : (
-												<Button
-													data-marketplace-install={plugin.id}
-													density="compact"
-													disabled={busyId !== undefined}
-													hierarchy="secondary"
-													onClick={() => void handleInstall(plugin)}
-													type="button"
-												>
-													{isBusy ? t("installing") : t("install")}
-												</Button>
-											)
-										) : null}
+												)
+											) : null}
+										</div>
 									</div>
 								</article>
 							);

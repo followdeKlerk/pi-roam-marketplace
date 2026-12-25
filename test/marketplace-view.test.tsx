@@ -7,6 +7,7 @@ import { type PageStandIns, pageStandIns, standIn, standInValue } from "@earendi
 import { PageView, usePageView } from "@earendil-works/pi-roam/v1/web";
 import { waitFor } from "@testing-library/dom";
 import { DEFAULT_MARKETPLACE_CONFIG, MarketplaceKind, MarketplaceView } from "../contract.ts";
+import { PREVIEW_ROUTE } from "../plugin.ts";
 import marketplaceWeb from "../web.tsx";
 
 const pi = ids.workspace("pi");
@@ -50,6 +51,17 @@ beforeEach(async () => {
 								authorGithub: "https://github.com/badlogic",
 								isNew: true,
 								installed: false,
+								previewUrl: `${PREVIEW_ROUTE}/badlogic.approvals`,
+							},
+							{
+								id: "ndk.marketplace",
+								name: "Marketplace",
+								category: "Search, Web & Browsing",
+								description: "Browse and install community plugins.",
+								repoUrl: "https://github.com/followdeKlerk/pi-roam-marketplace",
+								installCmd: "pi-roam plugin install git:github.com/followdeKlerk/pi-roam-marketplace",
+								authorName: "Nathan de Klerk",
+								installed: false,
 							},
 							{
 								id: "omaroam.themes",
@@ -68,6 +80,7 @@ beforeEach(async () => {
 						],
 					}),
 					installPlugin: async ({ id }) => {
+						if (id === "ndk.marketplace") throw new Error("install exploded");
 						lastInstalledId = id;
 						return {
 							ok: true,
@@ -148,4 +161,53 @@ it("badges new arrivals, banners updates, and filters by author", async () => {
 	await page.user.click(clear);
 	await page.screen.findByText("OmaThemes");
 	assert.deepEqual(page.errors, []);
+});
+
+it("shows preview images with generated fallbacks, and installs a collection with failure reporting", async () => {
+	await page.screen.findByText("Bash approvals");
+	await page.screen.findByText("Marketplace");
+
+	// Real preview image where resolved; generated fallback tile where not.
+	const img = document.querySelector<HTMLImageElement>(
+		'[data-marketplace-plugin="badlogic.approvals"] [data-marketplace-preview-img]',
+	);
+	assert.equal(img?.getAttribute("src"), `${PREVIEW_ROUTE}/badlogic.approvals`);
+	assert.equal(img?.getAttribute("loading"), "lazy");
+	assert.ok(
+		document.querySelector('[data-marketplace-plugin="ndk.marketplace"] [data-marketplace-preview-fallback]'),
+		"fallback tile",
+	);
+
+	// Open the Starter pack: only its present members show, with a banner.
+	const chip = document.querySelector<HTMLButtonElement>('[data-marketplace-collection="starter-pack"]');
+	assert.ok(chip !== null, "collection chip");
+	await page.user.click(chip);
+	await waitFor(() => assert.equal(document.querySelector('[data-marketplace-plugin="omaroam.themes"]'), null));
+	assert.ok(document.querySelector('[data-marketplace-plugin="badlogic.approvals"]') !== null);
+	assert.ok(document.querySelector('[data-marketplace-plugin="ndk.marketplace"]') !== null);
+	const banner = document.querySelector("[data-marketplace-collection-banner]");
+	assert.ok(banner?.textContent?.includes("Starter pack"));
+	assert.ok(banner?.textContent?.includes("0/2 installed"));
+
+	// Install all: approvals succeeds, marketplace fails, neither blocks the other,
+	// and the final summary names the failure.
+	const installAll = document.querySelector<HTMLButtonElement>("[data-marketplace-install-all]");
+	assert.ok(installAll !== null, "install all button");
+	await page.user.click(installAll);
+	await waitFor(() =>
+		assert.ok(
+			document.querySelector("[data-marketplace-status]")?.textContent?.includes("1/2 installed from Starter pack"),
+		),
+	);
+	const status = document.querySelector("[data-marketplace-status]")?.textContent ?? "";
+	assert.ok(status.includes("Failed"), status);
+	assert.ok(status.includes("Marketplace"), status);
+	assert.ok(document.querySelector('[data-marketplace-remove="badlogic.approvals"]') !== null);
+	assert.ok(document.querySelector('[data-marketplace-install="ndk.marketplace"]') !== null);
+
+	// Clearing the collection brings the full list back.
+	const clear = document.querySelector<HTMLButtonElement>("[data-marketplace-clear-collection]");
+	assert.ok(clear !== null);
+	await page.user.click(clear);
+	await page.screen.findByText("OmaThemes");
 });

@@ -56,6 +56,8 @@ export const CatalogPlugin = obj({
 	installed: bool(),
 	installedSource: opt(str()),
 	isNew: opt(bool()),
+	/** Same-origin preview image route for this plugin, when its README had a suitable screenshot. */
+	previewUrl: opt(str()),
 });
 export type CatalogPlugin = Static<typeof CatalogPlugin>;
 
