@@ -55,6 +55,7 @@ export const CatalogPlugin = obj({
 	installedVersion: opt(str()),
 	installed: bool(),
 	installedSource: opt(str()),
+	isNew: opt(bool()),
 });
 export type CatalogPlugin = Static<typeof CatalogPlugin>;
 
@@ -149,4 +150,36 @@ export function compareVersions(a: string, b: string): number {
 	if (pa.pre === undefined) return 1;
 	if (pb.pre === undefined) return -1;
 	return pa.pre < pb.pre ? -1 : 1;
+}
+
+/** Stable key grouping an author's plugins: their GitHub URL when known, else their name. */
+export function authorKey(plugin: { readonly authorName: string; readonly authorGithub?: string }): string {
+	const github = plugin.authorGithub?.trim().replace(/\/+$/, "").toLowerCase();
+	if (github) return github;
+	return `name:${plugin.authorName.trim().toLowerCase() || "unknown"}`;
+}
+
+/** True when an installed plugin's catalog version is newer than the installed one. */
+export function hasUpdate(plugin: {
+	readonly installed: boolean;
+	readonly version?: string;
+	readonly installedVersion?: string;
+}): boolean {
+	return (
+		plugin.installed &&
+		plugin.version !== undefined &&
+		plugin.installedVersion !== undefined &&
+		compareVersions(plugin.version, plugin.installedVersion) > 0
+	);
+}
+
+/** How many plugins in the list have an update available. Unknown installed state counts as none. */
+export function countUpdates(
+	plugins: readonly {
+		readonly installed: boolean;
+		readonly version?: string;
+		readonly installedVersion?: string;
+	}[],
+): number {
+	return plugins.filter(hasUpdate).length;
 }

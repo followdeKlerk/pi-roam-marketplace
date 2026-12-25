@@ -11,7 +11,14 @@ import {
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
-import { type CatalogPlugin, compareVersions, type MarketplaceKind } from "./contract.ts";
+import {
+	authorKey,
+	type CatalogPlugin,
+	compareVersions,
+	countUpdates,
+	hasUpdate,
+	type MarketplaceKind,
+} from "./contract.ts";
 import styles from "./marketplace.module.css";
 import { messages } from "./messages.ts";
 
@@ -19,6 +26,8 @@ export const VIEW_READ = ["catalogUrl", "refreshHours"] as const;
 
 const ALL_CATEGORY = "__all__";
 const INSTALLED_CATEGORY = "__installed__";
+const UPDATES_CATEGORY = "__updates__";
+const NEW_CATEGORY = "__new__";
 
 function formatRelativeAge(fetchedAt: number | undefined, justNow: string, never: string): string {
 	if (!fetchedAt) return never;
@@ -54,6 +63,9 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 	const [sort, setSort] = useState("catalog");
 	const [busyId, setBusyId] = useState<string | undefined>(undefined);
 	const [statusNote, setStatusNote] = useState<string | undefined>(undefined);
+	const [author, setAuthor] = useState<
+		{ readonly key: string; readonly name: string; readonly github?: string } | undefined
+	>(undefined);
 
 	const loadCatalog = useEffectEvent(async (refresh: boolean) => {
 		if (read === undefined) return;
@@ -80,12 +92,28 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 	}, [plugins]);
 
 	const installedCount = useMemo(() => plugins.filter((p) => p.installed).length, [plugins]);
+	const updateCount = useMemo(() => countUpdates(plugins), [plugins]);
+	const newCount = useMemo(() => plugins.filter((p) => p.isNew).length, [plugins]);
+	const authorCount = useMemo(
+		() => (author === undefined ? 0 : plugins.filter((p) => authorKey(p) === author.key).length),
+		[plugins, author],
+	);
 
 	const filtered = useMemo(() => {
 		const q = query.trim().toLowerCase();
 		const matches = plugins.filter((p) => {
+			if (author !== undefined && authorKey(p) !== author.key) return false;
 			if (category === INSTALLED_CATEGORY && !p.installed) return false;
-			if (category !== ALL_CATEGORY && category !== INSTALLED_CATEGORY && p.category !== category) return false;
+			if (category === UPDATES_CATEGORY && !hasUpdate(p)) return false;
+			if (category === NEW_CATEGORY && !p.isNew) return false;
+			if (
+				category !== ALL_CATEGORY &&
+				category !== INSTALLED_CATEGORY &&
+				category !== UPDATES_CATEGORY &&
+				category !== NEW_CATEGORY &&
+				p.category !== category
+			)
+				return false;
 			if (q.length === 0) return true;
 			return (
 				p.name.toLowerCase().includes(q) ||
@@ -107,7 +135,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		else if (sort === "installed")
 			sorted.sort((a, b) => Number(b.installed) - Number(a.installed) || a.name.localeCompare(b.name));
 		return sorted;
-	}, [plugins, query, category, sort]);
+	}, [plugins, query, category, sort, author]);
 
 	if (read === undefined) return null;
 
@@ -181,6 +209,12 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 						<option value={INSTALLED_CATEGORY}>
 							{t("installedOnly")} ({installedCount})
 						</option>
+						<option value={UPDATES_CATEGORY}>
+							{t("updatesOnly")} ({updateCount})
+						</option>
+						<option value={NEW_CATEGORY}>
+							{t("newOnly")} ({newCount})
+						</option>
 						{categories.map(([cat, count]) => (
 							<option key={cat} value={cat}>
 								{cat} ({count})
@@ -224,6 +258,43 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 					</span>
 				</div>
 
+				{updateCount > 0 && category !== UPDATES_CATEGORY ? (
+					<div className={styles.updateBanner} data-marketplace-updates-banner="">
+						<span>
+							{updateCount} {updateCount === 1 ? t("updateBannerOne") : t("updatesBanner")}
+						</span>
+						<button
+							className={styles.bannerButton}
+							data-marketplace-view-updates=""
+							onClick={() => setCategory(UPDATES_CATEGORY)}
+							type="button"
+						>
+							{t("viewUpdates")}
+						</button>
+					</div>
+				) : null}
+
+				{author !== undefined ? (
+					<div className={styles.authorBanner} data-marketplace-author-banner="">
+						<span>
+							{t("pluginsBy")} <strong>{author.name}</strong> ({authorCount})
+						</span>
+						{author.github !== undefined && /^https:\/\/github\.com\//i.test(author.github) ? (
+							<a href={author.github} rel="noopener noreferrer" target="_blank">
+								{t("authorGithub")}
+							</a>
+						) : null}
+						<button
+							className={styles.bannerButton}
+							data-marketplace-clear-author=""
+							onClick={() => setAuthor(undefined)}
+							type="button"
+						>
+							{t("showAll")}
+						</button>
+					</div>
+				) : null}
+
 				{statusNote ? (
 					<div className={styles.statusBanner} data-marketplace-status="">
 						{statusNote}
@@ -241,11 +312,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 					<div className={styles.grid}>
 						{filtered.map((plugin) => {
 							const isBusy = busyId === plugin.id;
-							const updateAvailable =
-								plugin.installed &&
-								plugin.version !== undefined &&
-								plugin.installedVersion !== undefined &&
-								compareVersions(plugin.version, plugin.installedVersion) > 0;
+							const updateAvailable = hasUpdate(plugin);
 							return (
 								<article
 									className={`${styles.card} ${plugin.installed ? styles.cardInstalled : ""}`}
@@ -272,13 +339,31 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 									</div>
 
 									<div className={styles.cardMeta}>
+										{plugin.isNew ? (
+											<span className={styles.newBadge} data-marketplace-new-badge="">
+												{t("newBadge")}
+											</span>
+										) : null}
 										{plugin.version !== undefined ? (
 											<span className={styles.versionBadge} data-marketplace-version={plugin.version}>
 												v{plugin.version}
 											</span>
 										) : null}
 										<span className={styles.categoryTag}>{plugin.category}</span>
-										<span className={styles.authorText}>by {plugin.authorName}</span>
+										<button
+											className={styles.authorButton}
+											data-marketplace-author={authorKey(plugin)}
+											onClick={() =>
+												setAuthor({
+													key: authorKey(plugin),
+													name: plugin.authorName,
+													...(plugin.authorGithub !== undefined ? { github: plugin.authorGithub } : {}),
+												})
+											}
+											type="button"
+										>
+											{t("byAuthor")} {plugin.authorName}
+										</button>
 										{checkedAge(plugin.checkedAt, t("checkedLabel")) !== undefined ? (
 											<span className={styles.checkedText}>
 												{checkedAge(plugin.checkedAt, t("checkedLabel"))}

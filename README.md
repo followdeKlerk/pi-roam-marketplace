@@ -2,7 +2,7 @@
 
 Browse, search, and one-click install community Pi Roam plugins from inside Pi Roam.
 
-The catalog comes from [exomoon0/pi-roam-directory](https://github.com/exomoon0/pi-roam-directory) (`data/plugins.json`), refreshed every 12 hours by default. Each card shows the plugin's version when the directory entry carries one, its category and author, whether it is already installed on this Pi, and a link to its repository.
+The catalog comes from [exomoon0/pi-roam-directory](https://github.com/exomoon0/pi-roam-directory) (`data/plugins.json`), refreshed every 12 hours by default. Each card shows the plugin's version when the directory entry carries one, its category and author (click an author to see all their plugins), whether it is already installed on this Pi, a "New" badge for plugins that recently appeared in the directory, and a link to its repository. When updates are available for installed plugins, a banner at the top of the page shows the count.
 
 ## Install
 

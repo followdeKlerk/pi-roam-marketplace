@@ -1,3 +1,11 @@
+## [0.4.0]
+
+### Added
+
+- Author filter: click an author on any card to list all their plugins, with a banner to clear back to the full list.
+- "New" badges for plugins that appeared in the directory since the previous catalog snapshot, kept for 14 days. Existing caches migrate without badging the whole catalog.
+- Updates banner at the top of the Marketplace page with the count of available updates, plus "Updates available" and "New arrivals" filters.
+
 ## [0.3.0]
 
 ### Added

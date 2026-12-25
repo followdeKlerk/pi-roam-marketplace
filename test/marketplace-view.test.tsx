@@ -47,6 +47,8 @@ beforeEach(async () => {
 								repoUrl: "https://github.com/badlogic/pi-roam-approvals",
 								installCmd: "pi-roam plugin install https://github.com/badlogic/pi-roam-approvals",
 								authorName: "Mario Zechner",
+								authorGithub: "https://github.com/badlogic",
+								isNew: true,
 								installed: false,
 							},
 							{
@@ -57,6 +59,9 @@ beforeEach(async () => {
 								repoUrl: "https://github.com/claudejaune/OmaRoam/tree/main/omaroam-themes",
 								installCmd: "pi-roam plugin install git:github.com/claudejaune/OmaRoam",
 								authorName: "claudejaune",
+								authorGithub: "https://github.com/claudejaune",
+								version: "0.2.0",
+								installedVersion: "0.1.0",
 								installed: true,
 								installedSource: "dir:/home/ndk/GitHub/OmaRoam/omaroam-themes",
 							},
@@ -101,5 +106,46 @@ it("lists plugins, filters by search, and installs a plugin", async () => {
 
 	await waitFor(() => assert.equal(lastInstalledId, "badlogic.approvals"));
 	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-remove="badlogic.approvals"]') !== null));
+	assert.deepEqual(page.errors, []);
+});
+
+it("badges new arrivals, banners updates, and filters by author", async () => {
+	await page.screen.findByText("Bash approvals");
+	await page.screen.findByText("OmaThemes");
+
+	// New badge only on the new plugin; update banner counts the one update.
+	await waitFor(() =>
+		assert.ok(document.querySelector('[data-marketplace-plugin="badlogic.approvals"] [data-marketplace-new-badge]')),
+	);
+	assert.equal(
+		document.querySelector('[data-marketplace-plugin="omaroam.themes"] [data-marketplace-new-badge]'),
+		null,
+	);
+	const banner = document.querySelector("[data-marketplace-updates-banner]");
+	assert.ok(banner?.textContent?.includes("1 update available"));
+
+	// View updates filters to just the updatable plugin.
+	const viewUpdates = document.querySelector<HTMLButtonElement>("[data-marketplace-view-updates]");
+	assert.ok(viewUpdates !== null);
+	await page.user.click(viewUpdates);
+	await waitFor(() => assert.equal(document.querySelector('[data-marketplace-plugin="badlogic.approvals"]'), null));
+	assert.ok(document.querySelector('[data-marketplace-plugin="omaroam.themes"]') !== null);
+
+	// Back to all, then filter by author and clear it.
+	const category = document.querySelector<HTMLSelectElement>("[data-marketplace-category]");
+	assert.ok(category !== null);
+	await page.user.selectOptions(category, "__all__");
+	await page.screen.findByText("Bash approvals");
+	const authorBtn = document.querySelector<HTMLButtonElement>(
+		'[data-marketplace-author="https://github.com/badlogic"]',
+	);
+	assert.ok(authorBtn !== null, "author button");
+	await page.user.click(authorBtn);
+	await waitFor(() => assert.equal(document.querySelector('[data-marketplace-plugin="omaroam.themes"]'), null));
+	assert.ok(document.querySelector("[data-marketplace-author-banner]")?.textContent?.includes("Mario Zechner"));
+	const clear = document.querySelector<HTMLButtonElement>("[data-marketplace-clear-author]");
+	assert.ok(clear !== null);
+	await page.user.click(clear);
+	await page.screen.findByText("OmaThemes");
 	assert.deepEqual(page.errors, []);
 });

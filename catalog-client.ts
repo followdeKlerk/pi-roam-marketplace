@@ -59,6 +59,39 @@ interface DiskCache {
 	readonly url: string;
 	readonly fetchedAt: number;
 	readonly entries: readonly ParsedCatalogEntry[];
+	/** Plugin ID -> when it first appeared in the catalog (ms). 0 = baseline, never badged as new. */
+	readonly seen?: Readonly<Record<string, number>>;
+}
+
+/** How long a plugin keeps its "New" badge after first appearing in the catalog. */
+export const NEW_BADGE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * Merge a freshly fetched catalog into the seen-map.
+ * No prior snapshot (first run, or a different catalog URL) baselines everything at 0,
+ * so nothing is badged. IDs absent from the prior snapshot are stamped `now`.
+ * IDs no longer in the catalog are pruned, so a re-added plugin badges again.
+ */
+export function mergeSeen(
+	prior: Readonly<Record<string, number>> | undefined,
+	entries: readonly { readonly id: string }[],
+	now: number,
+): Record<string, number> {
+	// An empty fetch must not wipe history, or the next real fetch would badge everything.
+	if (entries.length === 0 && prior !== undefined) return { ...prior };
+	// Null-prototype so an ID like "__proto__" is stored as data, not as a prototype.
+	const seen: Record<string, number> = Object.create(null) as Record<string, number>;
+	for (const entry of entries) {
+		if (prior === undefined) seen[entry.id] = 0;
+		else if (entry.id in prior) seen[entry.id] = Math.min(prior[entry.id] ?? 0, now);
+		else seen[entry.id] = now;
+	}
+	return seen;
+}
+
+/** True when a plugin first appeared within the badge window. Baseline (0) and future stamps are not new. */
+export function isNewArrival(firstSeen: number | undefined, now: number): boolean {
+	return firstSeen !== undefined && firstSeen > 0 && firstSeen <= now && now - firstSeen <= NEW_BADGE_WINDOW_MS;
 }
 
 interface RawPluginSource {
@@ -216,16 +249,22 @@ export class MarketplaceClient {
 			const raw = await readFile(this.cachePath, "utf8");
 			const parsed = JSON.parse(raw) as Partial<DiskCache>;
 			if (
-				parsed.schema === 3 &&
+				(parsed.schema === 3 || parsed.schema === 4) &&
 				parsed.url === url &&
 				typeof parsed.fetchedAt === "number" &&
 				Array.isArray(parsed.entries)
 			) {
-				this.#memoryCache = {
-					url: parsed.url,
-					fetchedAt: parsed.fetchedAt,
-					entries: parsed.entries as ParsedCatalogEntry[],
-				};
+				const entries = parsed.entries as ParsedCatalogEntry[];
+				const seen: Record<string, number> = Object.create(null) as Record<string, number>;
+				if (parsed.schema === 4 && parsed.seen !== null && typeof parsed.seen === "object") {
+					for (const [id, stamp] of Object.entries(parsed.seen)) {
+						if (typeof stamp === "number" && Number.isFinite(stamp) && stamp >= 0) seen[id] = stamp;
+					}
+				} else {
+					Object.assign(seen, mergeSeen(undefined, entries, parsed.fetchedAt));
+				}
+				this.#memoryCache = { schema: 4, url: parsed.url, fetchedAt: parsed.fetchedAt, entries, seen };
+				if (parsed.schema === 3) await this.saveDiskCache(this.#memoryCache);
 				return this.#memoryCache;
 			}
 		} catch {
@@ -250,11 +289,15 @@ export class MarketplaceClient {
 		refreshHours: number,
 		force = false,
 		signal?: AbortSignal,
-	): Promise<{ readonly fetchedAt: number; readonly entries: readonly ParsedCatalogEntry[] }> {
+	): Promise<{
+		readonly fetchedAt: number;
+		readonly entries: readonly ParsedCatalogEntry[];
+		readonly seen: Readonly<Record<string, number>>;
+	}> {
 		const ttlMs = Math.max(1, refreshHours) * 60 * 60 * 1000;
 		const cached = await this.loadDiskCache(url);
 		if (!force && cached && Date.now() - cached.fetchedAt < ttlMs) {
-			return { fetchedAt: cached.fetchedAt, entries: cached.entries };
+			return { fetchedAt: cached.fetchedAt, entries: cached.entries, seen: cached.seen ?? {} };
 		}
 
 		const controller = new AbortController();
@@ -272,12 +315,18 @@ export class MarketplaceClient {
 			}
 			const json = (await response.json()) as unknown;
 			const entries = parseCatalog(json);
-			const next: DiskCache = { schema: 3, url, fetchedAt: Date.now(), entries };
+			if (entries.length === 0 && cached !== undefined && cached.entries.length > 0) {
+				// A broken/empty directory response must not blank a working catalog.
+				return { fetchedAt: cached.fetchedAt, entries: cached.entries, seen: cached.seen ?? {} };
+			}
+			const now = Date.now();
+			const seen = mergeSeen(cached?.seen, entries, now);
+			const next: DiskCache = { schema: 4, url, fetchedAt: now, entries, seen };
 			await this.saveDiskCache(next);
-			return { fetchedAt: next.fetchedAt, entries: next.entries };
+			return { fetchedAt: next.fetchedAt, entries: next.entries, seen };
 		} catch (error) {
 			if (!force && cached) {
-				return { fetchedAt: cached.fetchedAt, entries: cached.entries };
+				return { fetchedAt: cached.fetchedAt, entries: cached.entries, seen: cached.seen ?? {} };
 			}
 			throw error;
 		} finally {
@@ -336,7 +385,7 @@ export class MarketplaceClient {
 		force = false,
 		signal?: AbortSignal,
 	): Promise<{ readonly fetchedAt: number; readonly plugins: CatalogPlugin[] }> {
-		const [{ fetchedAt, entries }, installedMap, installedVersions] = await Promise.all([
+		const [{ fetchedAt, entries, seen }, installedMap, installedVersions] = await Promise.all([
 			this.getCatalogEntries(url, refreshHours, force, signal),
 			this.listInstalledMap(signal),
 			this.listInstalledVersions(signal),
@@ -346,6 +395,7 @@ export class MarketplaceClient {
 			const installedVersion = installedVersions.get(entry.id);
 			return {
 				...entry,
+				isNew: isNewArrival(seen[entry.id], Date.now()),
 				installed: installedSource !== undefined,
 				...(installedSource !== undefined ? { installedSource } : {}),
 				...(installedVersion !== undefined ? { installedVersion } : {}),
