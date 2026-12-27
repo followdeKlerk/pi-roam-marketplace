@@ -6,7 +6,7 @@ import { ids } from "@earendil-works/pi-roam/v1/testing";
 import { type PageStandIns, pageStandIns, standIn, standInValue } from "@earendil-works/pi-roam/v1/testing/page";
 import { PageView, usePageView } from "@earendil-works/pi-roam/v1/web";
 import { waitFor } from "@testing-library/dom";
-import { DEFAULT_MARKETPLACE_CONFIG, MarketplaceKind, MarketplaceView } from "../contract.ts";
+import { type CatalogPlugin, DEFAULT_MARKETPLACE_CONFIG, MarketplaceKind, MarketplaceView } from "../contract.ts";
 import { PREVIEW_ROUTE } from "../plugin.ts";
 import marketplaceWeb from "../web.tsx";
 
@@ -21,12 +21,17 @@ let page: PageStandIns;
 let lastInstalledId: string | undefined;
 let lastInstallArgs: { id: string; repoUrl: string; installCmd: string } | undefined;
 let fillerCount = 0;
+let catalogUrl: ReturnType<typeof standInValue<string>>;
+let catalogOverride: (() => CatalogPlugin[]) | undefined;
+let onUpdatePlugin: ((source: string) => void) | undefined;
 
 beforeEach(async () => {
 	lastInstalledId = undefined;
 	fillerCount = 0;
 	lastInstallArgs = undefined;
-	const catalogUrl = standInValue<string>(DEFAULT_MARKETPLACE_CONFIG.catalogUrl);
+	catalogOverride = undefined;
+	onUpdatePlugin = undefined;
+	catalogUrl = standInValue<string>(DEFAULT_MARKETPLACE_CONFIG.catalogUrl);
 	const refreshHours = standInValue<number>(DEFAULT_MARKETPLACE_CONFIG.refreshHours);
 
 	page = await pageStandIns(
@@ -43,56 +48,59 @@ beforeEach(async () => {
 					refreshHours: () => refreshHours.watch(self),
 					listCatalog: async () => ({
 						fetchedAt: Date.now(),
-						plugins: [
-							{
-								id: "badlogic.approvals",
-								name: "Bash approvals",
-								category: "Approvals, Secrets & Sign-in",
-								description: "Asks before running bash commands.",
-								repoUrl: "https://github.com/badlogic/pi-roam-approvals",
-								installCmd: "pi-roam plugin install https://github.com/badlogic/pi-roam-approvals",
-								authorName: "Mario Zechner",
-								authorGithub: "https://github.com/badlogic",
-								isNew: true,
-								installed: false,
-								previewUrl: `${PREVIEW_ROUTE}/badlogic.approvals`,
-							},
-							{
-								id: "ndk.marketplace",
-								name: "Marketplace",
-								category: "Search, Web & Browsing",
-								description: "Browse and install community plugins.",
-								repoUrl: "https://github.com/followdeKlerk/pi-roam-marketplace",
-								installCmd: "pi-roam plugin install git:github.com/followdeKlerk/pi-roam-marketplace",
-								authorName: "Nathan de Klerk",
-								installed: false,
-							},
-							{
-								id: "omaroam.themes",
-								name: "OmaThemes",
-								category: "UI, Themes & Accessibility",
-								description: "Omarchy themes for Pi Roam.",
-								repoUrl: "https://github.com/claudejaune/OmaRoam/tree/main/omaroam-themes",
-								installCmd: "pi-roam plugin install git:github.com/claudejaune/OmaRoam",
-								authorName: "claudejaune",
-								authorGithub: "https://github.com/claudejaune",
-								version: "0.2.0",
-								installedVersion: "0.1.0",
-								installed: true,
-								installedSource: "dir:/home/ndk/GitHub/OmaRoam/omaroam-themes",
-							},
-							// Filler so the render cap has something to cap (153 total).
-							...Array.from({ length: fillerCount }, (_, i) => ({
-								id: `filler.plugin-${i}`,
-								name: `Filler plugin ${i}`,
-								category: "Filler",
-								description: "Filler entry for render-cap tests.",
-								repoUrl: `https://github.com/filler/plugin-${i}`,
-								installCmd: `pi-roam plugin install git:github.com/filler/plugin-${i}`,
-								authorName: "Filler Author",
-								installed: false,
-							})),
-						],
+						plugins:
+							catalogOverride !== undefined
+								? catalogOverride()
+								: [
+										{
+											id: "badlogic.approvals",
+											name: "Bash approvals",
+											category: "Approvals, Secrets & Sign-in",
+											description: "Asks before running bash commands.",
+											repoUrl: "https://github.com/badlogic/pi-roam-approvals",
+											installCmd: "pi-roam plugin install https://github.com/badlogic/pi-roam-approvals",
+											authorName: "Mario Zechner",
+											authorGithub: "https://github.com/badlogic",
+											isNew: true,
+											installed: false,
+											previewUrl: `${PREVIEW_ROUTE}/badlogic.approvals`,
+										},
+										{
+											id: "ndk.marketplace",
+											name: "Marketplace",
+											category: "Search, Web & Browsing",
+											description: "Browse and install community plugins.",
+											repoUrl: "https://github.com/followdeKlerk/pi-roam-marketplace",
+											installCmd: "pi-roam plugin install git:github.com/followdeKlerk/pi-roam-marketplace",
+											authorName: "Nathan de Klerk",
+											installed: false,
+										},
+										{
+											id: "omaroam.themes",
+											name: "OmaThemes",
+											category: "UI, Themes & Accessibility",
+											description: "Omarchy themes for Pi Roam.",
+											repoUrl: "https://github.com/claudejaune/OmaRoam/tree/main/omaroam-themes",
+											installCmd: "pi-roam plugin install git:github.com/claudejaune/OmaRoam",
+											authorName: "claudejaune",
+											authorGithub: "https://github.com/claudejaune",
+											version: "0.2.0",
+											installedVersion: "0.1.0",
+											installed: true,
+											installedSource: "dir:/home/ndk/GitHub/OmaRoam/omaroam-themes",
+										},
+										// Filler so the render cap has something to cap (153 total).
+										...Array.from({ length: fillerCount }, (_, i) => ({
+											id: `filler.plugin-${i}`,
+											name: `Filler plugin ${i}`,
+											category: "Filler",
+											description: "Filler entry for render-cap tests.",
+											repoUrl: `https://github.com/filler/plugin-${i}`,
+											installCmd: `pi-roam plugin install git:github.com/filler/plugin-${i}`,
+											authorName: "Filler Author",
+											installed: false,
+										})),
+									],
 					}),
 					installPlugin: async ({ id, repoUrl, installCmd }) => {
 						lastInstallArgs = { id, repoUrl, installCmd };
@@ -106,7 +114,10 @@ beforeEach(async () => {
 						};
 					},
 					removePlugin: async ({ source }) => ({ ok: true, source, output: "removed" }),
-					updatePlugin: async ({ source }) => ({ ok: true, source, output: "updated" }),
+					updatePlugin: async ({ source }) => {
+						onUpdatePlugin?.(source);
+						return { ok: true, source, output: "updated" };
+					},
 					configure: async () => null,
 				})),
 			],
@@ -361,5 +372,218 @@ it("caps rendered cards, reveals more on demand, and resets on filter change", a
 	await page.user.selectOptions(category, "__all__");
 	await waitFor(() => assert.equal(cards(), 120));
 	assert.ok(document.querySelector("[data-marketplace-show-more]") !== null);
+	assert.deepEqual(page.errors, []);
+});
+
+it("clears conflicting filters on View updates and resets stale missing category after refresh", async () => {
+	await page.screen.findByText("Bash approvals");
+	fillerCount = 2;
+	const refresh = document.querySelector<HTMLButtonElement>("[data-marketplace-refresh]");
+	assert.ok(refresh !== null, "refresh button");
+	await page.user.click(refresh);
+	await page.screen.findByText("Filler plugin 0");
+
+	// Apply conflicting search, collection, and author filters.
+	const search = document.querySelector<HTMLInputElement>("[data-marketplace-search]");
+	const category = document.querySelector<HTMLSelectElement>("[data-marketplace-category]");
+	assert.ok(search !== null && category !== null);
+	await page.user.type(search, "approvals");
+	const chip = document.querySelector<HTMLButtonElement>('[data-marketplace-collection="starter-pack"]');
+	assert.ok(chip !== null);
+	await page.user.click(chip);
+	const authorBtn = document.querySelector<HTMLButtonElement>(
+		'[data-marketplace-author="https://github.com/badlogic"]',
+	);
+	assert.ok(authorBtn !== null);
+	await page.user.click(authorBtn);
+	await waitFor(() => assert.equal(document.querySelector('[data-marketplace-plugin="omaroam.themes"]'), null));
+
+	// Clicking View updates clears conflicting filters so updatable plugins show.
+	const viewUpdates = document.querySelector<HTMLButtonElement>("[data-marketplace-view-updates]");
+	assert.ok(viewUpdates !== null);
+	await page.user.click(viewUpdates);
+	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-plugin="omaroam.themes"]') !== null));
+	assert.equal(search.value, "");
+	assert.equal(category.value, "__updates__");
+	assert.equal(document.querySelector("[data-marketplace-author-banner]"), null);
+	assert.equal(document.querySelector("[data-marketplace-collection-banner]"), null);
+
+	// Select a category that disappears on refresh; category resets to __all__.
+	await page.user.selectOptions(category, "Filler");
+	await waitFor(() => assert.equal(document.querySelector('[data-marketplace-plugin="omaroam.themes"]'), null));
+	fillerCount = 0;
+	await page.user.click(refresh);
+	await waitFor(() => assert.equal(category.value, "__all__"));
+	await page.screen.findByText("Bash approvals");
+	await page.screen.findByText("OmaThemes");
+	assert.deepEqual(page.errors, []);
+});
+
+it("resets pagination and failed previews when catalog URL changes", async () => {
+	await page.screen.findByText("Bash approvals");
+	fillerCount = 150;
+	const refresh = document.querySelector<HTMLButtonElement>("[data-marketplace-refresh]");
+	assert.ok(refresh !== null);
+	await page.user.click(refresh);
+	const cards = () => document.querySelectorAll("[data-marketplace-plugin]").length;
+	await waitFor(() => assert.equal(cards(), 120));
+
+	// Expand pagination and fail a preview image.
+	const showMore = document.querySelector<HTMLButtonElement>("[data-marketplace-show-more]");
+	assert.ok(showMore !== null);
+	await page.user.click(showMore);
+	await waitFor(() => assert.equal(cards(), 153));
+	const img = document.querySelector<HTMLImageElement>(
+		'[data-marketplace-plugin="badlogic.approvals"] [data-marketplace-preview-img]',
+	);
+	assert.ok(img !== null);
+	img.dispatchEvent(new window.Event("error"));
+	await waitFor(() =>
+		assert.ok(
+			document.querySelector(
+				'[data-marketplace-plugin="badlogic.approvals"] [data-marketplace-preview-fallback]',
+			) !== null,
+		),
+	);
+
+	// Changing catalogUrl resets pagination back to 120 and retries failed previews.
+	catalogUrl.set("https://example.com/other-plugins.json");
+	await waitFor(() => assert.equal(cards(), 120));
+	await waitFor(() =>
+		assert.ok(
+			document.querySelector('[data-marketplace-plugin="badlogic.approvals"] [data-marketplace-preview-img]') !==
+				null,
+		),
+	);
+	assert.deepEqual(page.errors, []);
+});
+
+it("keyboard Show more focuses first appended card, announces progress, and shows honest chunk label", async () => {
+	await page.screen.findByText("Bash approvals");
+	fillerCount = 250;
+	const refresh = document.querySelector<HTMLButtonElement>("[data-marketplace-refresh]");
+	assert.ok(refresh !== null);
+	await page.user.click(refresh);
+	const cards = () => document.querySelectorAll("[data-marketplace-plugin]").length;
+	await waitFor(() => assert.equal(cards(), 120));
+
+	// With 133 remaining (> 120), button honestly shows 120 more and 133 remaining.
+	const showMore = document.querySelector<HTMLButtonElement>("[data-marketplace-show-more]");
+	assert.ok(showMore !== null);
+	assert.ok(showMore.textContent?.includes("120 more"), showMore.textContent ?? "");
+	assert.ok(showMore.textContent?.includes("133 remaining"), showMore.textContent ?? "");
+
+	showMore.focus();
+	await page.user.keyboard("{Enter}");
+	await waitFor(() => assert.equal(cards(), 240));
+	const firstAppended = document.querySelector('[data-marketplace-plugin="filler.plugin-117"]');
+	assert.ok(firstAppended !== null);
+	assert.equal(document.activeElement, firstAppended);
+	const live = document.querySelector("[data-marketplace-live]");
+	assert.ok(live?.textContent?.includes("120 more"), live?.textContent ?? "");
+	assert.ok(live?.textContent?.includes("240 / 253"), live?.textContent ?? "");
+
+	// Final chunk has 13 remaining (<= 120).
+	const showMoreFinal = document.querySelector<HTMLButtonElement>("[data-marketplace-show-more]");
+	assert.ok(showMoreFinal !== null);
+	assert.ok(showMoreFinal.textContent?.includes("13 more"), showMoreFinal.textContent ?? "");
+	showMoreFinal.focus();
+	await page.user.keyboard("{Enter}");
+	await waitFor(() => assert.equal(cards(), 253));
+	assert.equal(document.querySelector("[data-marketplace-show-more]"), null);
+	const secondAppended = document.querySelector('[data-marketplace-plugin="filler.plugin-237"]');
+	assert.ok(secondAppended !== null);
+	assert.equal(document.activeElement, secondAppended);
+	assert.ok(live?.textContent?.includes("13 more"), live?.textContent ?? "");
+	assert.ok(live?.textContent?.includes("253 / 253"), live?.textContent ?? "");
+	assert.deepEqual(page.errors, []);
+});
+
+it("clears stale installedVersion on remove/reinstall and reconciles shared-source updates", async () => {
+	await page.screen.findByText("OmaThemes");
+	assert.ok(
+		document.querySelector('[data-marketplace-plugin="omaroam.themes"] [data-marketplace-update-badge]') !== null,
+	);
+
+	// Remove then reinstall OmaThemes: stale installedVersion must not reappear.
+	const removeBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-remove="omaroam.themes"]');
+	assert.ok(removeBtn !== null);
+	await page.user.click(removeBtn);
+	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-install="omaroam.themes"]') !== null));
+	assert.equal(document.querySelector("[data-marketplace-updates-banner]"), null);
+
+	const installBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-install="omaroam.themes"]');
+	assert.ok(installBtn !== null);
+	await page.user.click(installBtn);
+	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-remove="omaroam.themes"]') !== null));
+	assert.equal(
+		document.querySelector('[data-marketplace-plugin="omaroam.themes"] [data-marketplace-update-badge]'),
+		null,
+	);
+	assert.ok(
+		document.querySelector('[data-marketplace-plugin="omaroam.themes"] [data-marketplace-installed-badge]') !== null,
+	);
+
+	// Shared-source update reconciles sibling statuses from catalog without assuming catalog versions.
+	let monoAInstalled = "1.0.0";
+	let monoBInstalled = "1.0.0";
+	catalogOverride = () => [
+		{
+			id: "mono.a",
+			name: "Mono A",
+			category: "Tools",
+			description: "First plugin in shared repo.",
+			repoUrl: "https://github.com/org/mono",
+			installCmd: "pi-roam plugin install git:github.com/org/mono",
+			authorName: "Org",
+			version: "2.0.0",
+			installedVersion: monoAInstalled,
+			installed: true,
+			installedSource: "git:github.com/org/mono",
+		},
+		{
+			id: "mono.b",
+			name: "Mono B",
+			category: "Tools",
+			description: "Second plugin in shared repo.",
+			repoUrl: "https://github.com/org/mono",
+			installCmd: "pi-roam plugin install git:github.com/org/mono",
+			authorName: "Org",
+			version: "3.0.0",
+			installedVersion: monoBInstalled,
+			installed: true,
+			installedSource: "git:github.com/org/mono",
+		},
+	];
+	onUpdatePlugin = (source) => {
+		if (source === "git:github.com/org/mono") {
+			monoAInstalled = "2.0.0";
+			monoBInstalled = "2.5.0";
+		}
+	};
+	const refresh = document.querySelector<HTMLButtonElement>("[data-marketplace-refresh]");
+	assert.ok(refresh !== null);
+	await page.user.click(refresh);
+	await page.screen.findByText("Mono A");
+	assert.ok(
+		document
+			.querySelector('[data-marketplace-plugin="mono.b"] [data-marketplace-update-badge]')
+			?.textContent?.includes("v1.0.0 → v3.0.0"),
+	);
+
+	const updateBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-update="mono.a"]');
+	assert.ok(updateBtn !== null);
+	await page.user.click(updateBtn);
+	await waitFor(() =>
+		assert.equal(document.querySelector('[data-marketplace-plugin="mono.a"] [data-marketplace-update-badge]'), null),
+	);
+	assert.ok(document.querySelector('[data-marketplace-plugin="mono.a"] [data-marketplace-installed-badge]') !== null);
+	await waitFor(() =>
+		assert.ok(
+			document
+				.querySelector('[data-marketplace-plugin="mono.b"] [data-marketplace-update-badge]')
+				?.textContent?.includes("v2.5.0 → v3.0.0"),
+		),
+	);
 	assert.deepEqual(page.errors, []);
 });

@@ -88,6 +88,7 @@ it("parses only safe github.com repo URLs and derives README candidates", () => 
 function fakeResponse(status: number, body: string, url = ""): Response {
 	return {
 		status,
+		headers: new Headers(),
 		ok: status >= 200 && status < 300,
 		url,
 		body: null,

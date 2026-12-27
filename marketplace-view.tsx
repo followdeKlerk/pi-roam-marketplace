@@ -10,7 +10,7 @@ import {
 	useAction,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
-import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { COLLECTIONS, collectionById } from "./collections.ts";
 import {
 	authorKey,
@@ -170,21 +170,40 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 	const [profileProgress, setProfileProgress] = useState<
 		{ readonly currentName: string; readonly done: number; readonly total: number } | undefined
 	>(undefined);
+	const listRef = useRef<HTMLDivElement>(null);
+	const pendingFocusIdRef = useRef<string | undefined>(undefined);
+	const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
-	const loadCatalog = useEffectEvent(async (refresh: boolean) => {
+	const loadCatalog = async (refresh: boolean) => {
 		if (read === undefined) return;
 		const res = await catalogAction.overlap((ctx) => read.listCatalog({ refresh }, ctx));
 		if (res.kind === "done") {
 			setPlugins(res.value.plugins);
 			setFetchedAt(res.value.fetchedAt);
+			setCategory((prev) => {
+				if (
+					prev === ALL_CATEGORY ||
+					prev === INSTALLED_CATEGORY ||
+					prev === UPDATES_CATEGORY ||
+					prev === NEW_CATEGORY
+				)
+					return prev;
+				return res.value.plugins.some((p) => p.category === prev) ? prev : ALL_CATEGORY;
+			});
 		}
-	});
+	};
+	const loadCurrentCatalog = useEffectEvent(() => loadCatalog(false));
+
+	useEffect(() => {
+		void held.data.catalogUrl;
+		setFailedPreviews((prev) => (prev.size === 0 ? prev : new Set()));
+	}, [held.data.catalogUrl]);
 
 	useEffect(() => {
 		void held.data.catalogUrl;
 		void held.data.refreshHours;
 		void read;
-		void loadCatalog(false);
+		void loadCurrentCatalog();
 	}, [held.data.catalogUrl, held.data.refreshHours, read]);
 
 	const categories = useMemo(() => {
@@ -275,15 +294,31 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		return sorted;
 	}, [plugins, query, category, sort, author, collection]);
 
-	// Render cap keyed by the filter signature: any filter change starts again
-	// from the first chunk, "Show more" extends the current signature only.
-	const filterKey = [query, category, sort, author?.key ?? "", collectionId ?? ""].join("\u0000");
+	// Render cap keyed by the catalog URL and filter signature: any change starts
+	// again from the first chunk, "Show more" extends the current signature only.
+	const filterKey = [held.data.catalogUrl, query, category, sort, author?.key ?? "", collectionId ?? ""].join(
+		"\u0000",
+	);
 	// Adjusting state during render (React's pattern for derived resets): a
-	// filter change — including returning to a previously expanded filter —
-	// starts again from the first chunk.
-	if (visibleState.key !== filterKey) setVisibleState({ key: filterKey, count: RENDER_PAGE_SIZE });
+	// filter or catalog URL change — including returning to a previously expanded
+	// filter — starts again from the first chunk.
+	if (visibleState.key !== filterKey) {
+		setVisibleState({ key: filterKey, count: RENDER_PAGE_SIZE });
+		if (liveAnnouncement !== "") setLiveAnnouncement("");
+	}
 	const visibleCount = visibleState.key === filterKey ? visibleState.count : RENDER_PAGE_SIZE;
 	const visible = filtered.slice(0, visibleCount);
+	const remainingCount = filtered.length - visible.length;
+	const nextChunkCount = Math.min(RENDER_PAGE_SIZE, remainingCount);
+
+	useEffect(() => {
+		const targetId = pendingFocusIdRef.current;
+		if (targetId === undefined) return;
+		pendingFocusIdRef.current = undefined;
+		const cards = listRef.current?.querySelectorAll<HTMLElement>("[data-marketplace-plugin]");
+		const target = cards ? Array.from(cards).find((el) => el.dataset.marketplacePlugin === targetId) : undefined;
+		target?.focus();
+	});
 
 	if (read === undefined) return null;
 
@@ -297,7 +332,11 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		setBusyId(undefined);
 		if (res.kind === "done") {
 			setPlugins((prev) =>
-				prev.map((p) => (p.id === plugin.id ? { ...p, installed: true, installedSource: res.value.source } : p)),
+				prev.map((p) =>
+					p.id === plugin.id
+						? { ...p, installed: true, installedSource: res.value.source, installedVersion: undefined }
+						: p,
+				),
 			);
 			setStatusNote(`${plugin.name}: ${t("installSuccess")}`);
 		}
@@ -313,7 +352,9 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		if (res.kind === "done") {
 			setPlugins((prev) =>
 				prev.map((p) =>
-					p.installedSource === source ? { ...p, installed: false, installedSource: undefined } : p,
+					p.installedSource === source
+						? { ...p, installed: false, installedSource: undefined, installedVersion: undefined }
+						: p,
 				),
 			);
 			setStatusNote(`${plugin.name}: ${t("removeSuccess")}`);
@@ -328,8 +369,11 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		const res = await mutateAction.run((ctx) => edit.updatePlugin({ source }, ctx));
 		setBusyId(undefined);
 		if (res.kind === "done") {
-			setPlugins((prev) => prev.map((p) => (p.id === plugin.id ? { ...p, installedVersion: p.version } : p)));
+			setPlugins((prev) =>
+				prev.map((p) => (p.installedSource === source ? { ...p, installedVersion: undefined } : p)),
+			);
 			setStatusNote(`${plugin.name}: ${t("updateSuccess")}`);
+			await loadCatalog(false);
 		}
 	};
 
@@ -350,7 +394,11 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 			if (res.kind === "done") {
 				installed++;
 				setPlugins((prev) =>
-					prev.map((p) => (p.id === plugin.id ? { ...p, installed: true, installedSource: res.value.source } : p)),
+					prev.map((p) =>
+						p.id === plugin.id
+							? { ...p, installed: true, installedSource: res.value.source, installedVersion: undefined }
+							: p,
+					),
 				);
 			} else {
 				failures.push(`${plugin.name}: ${res.kind === "failed" ? res.error : "busy"}`);
@@ -608,7 +656,12 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 						<button
 							className={styles.bannerButton}
 							data-marketplace-view-updates=""
-							onClick={() => setCategory(UPDATES_CATEGORY)}
+							onClick={() => {
+								setQuery("");
+								setAuthor(undefined);
+								setCollectionId(undefined);
+								setCategory(UPDATES_CATEGORY);
+							}}
 							type="button"
 						>
 							{t("viewUpdates")}
@@ -645,7 +698,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 				<ErrorLine text={catalogAction.error ?? mutateAction.error} />
 			</div>
 
-			<div className={styles.scrollArea} data-marketplace-list="">
+			<div className={styles.scrollArea} data-marketplace-list="" ref={listRef}>
 				{panel === "publish" ? (
 					<section className={styles.panel} data-marketplace-publish-panel="">
 						<div className={styles.panelHead}>
@@ -915,6 +968,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 									className={`${styles.card} ${plugin.installed ? styles.cardInstalled : ""}`}
 									data-marketplace-plugin={plugin.id}
 									key={plugin.id}
+									tabIndex={-1}
 								>
 									<div className={styles.previewTile} data-marketplace-preview={plugin.id}>
 										{plugin.previewUrl?.startsWith(`${PREVIEW_ROUTE}/`) === true &&
@@ -1065,19 +1119,32 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 						})}
 					</div>
 				)}
-				{visible.length < filtered.length ? (
+				{remainingCount > 0 ? (
 					<div className={styles.showMoreRow}>
 						<Button
 							data-marketplace-show-more=""
 							density="compact"
 							hierarchy="secondary"
-							onClick={() => setVisibleState({ key: filterKey, count: visibleCount + RENDER_PAGE_SIZE })}
+							onClick={() => {
+								const firstAppended = filtered[visible.length];
+								const nextCount = visible.length + nextChunkCount;
+								pendingFocusIdRef.current = firstAppended?.id;
+								setVisibleState({ key: filterKey, count: nextCount });
+								setLiveAnnouncement(
+									`${t("loadedMorePrefix")} ${nextChunkCount} ${t("morePlugins")}. ${t("showing")} ${nextCount} / ${filtered.length} ${t("pluginsCount")}.`,
+								);
+							}}
 							type="button"
 						>
-							{t("showMore")} ({filtered.length - visible.length} {t("morePlugins")})
+							{nextChunkCount < remainingCount
+								? `${t("showMore")} (${nextChunkCount} ${t("morePlugins")}, ${remainingCount} ${t("remainingPlugins")})`
+								: `${t("showMore")} (${remainingCount} ${t("morePlugins")})`}
 						</Button>
 					</div>
 				) : null}
+				<div aria-atomic="true" aria-live="polite" data-marketplace-live="" className={styles.liveAnnouncement}>
+					{liveAnnouncement}
+				</div>
 			</div>
 		</div>
 	);

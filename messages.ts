@@ -57,6 +57,8 @@ export const messages = marketplacePlugin.messages({
 		showing: "Showing",
 		showMore: "Show more",
 		morePlugins: "more",
+		remainingPlugins: "remaining",
+		loadedMorePrefix: "Loaded",
 		authorGithub: "Author on GitHub",
 		allPlugins: "All plugins",
 		installAll: "Install all",

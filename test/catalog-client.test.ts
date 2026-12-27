@@ -461,11 +461,293 @@ it("baselines bulk imports instead of flooding New badges, and clears an existin
 	assert.equal(isNewArrival(cleaned["genuine.0"], now), true);
 	// No flood -> same reference back (callers use this to skip persisting).
 	assert.equal(defloodSeen(cleaned, 953, now), cleaned);
-	// mergeSeen also clears a prior flood cohort on the next fetch.
-	const refetched = mergeSeen(flooded, [...ids(527, "old"), ...ids(422, "bulk")], now);
-	assert.equal(Object.values(refetched).filter((s) => isNewArrival(s, now)).length, 0);
+	// mergeSeen must NOT erase existing valid badges when the catalog later shrinks.
+	const largePrior: Record<string, number> = {};
+	for (const e of ids(1000, "base")) largePrior[e.id] = 0;
+	const validBatch = mergeSeen(largePrior, [...ids(1000, "base"), ...ids(60, "fresh")], now - 3_600_000);
+	assert.equal(Object.values(validBatch).filter((s) => isNewArrival(s, now)).length, 60);
+	const shrunk = mergeSeen(validBatch, [...ids(440, "base"), ...ids(60, "fresh")], now);
+	assert.equal(Object.values(shrunk).filter((s) => isNewArrival(s, now)).length, 60);
 	// Hostile ID in a bulk import stays data, not a prototype.
 	const hostile = mergeSeen(prior, [...ids(527, "old"), { id: "__proto__" }, ...ids(100, "bulk")], now);
-	assert.equal(hostile["__proto__"], 0);
+	assert.equal(hostile.__proto__, 0);
 	assert.equal(Object.getPrototypeOf(hostile), null);
+});
+
+it("skips malformed catalog rows safely and bounds field sizes", () => {
+	const huge = "x".repeat(10_000);
+	const entries = parseCatalog([
+		null,
+		undefined,
+		42,
+		"string",
+		["array"],
+		{ id: 123, name: "Numeric ID" },
+		{ id: "bad.name", name: 456 },
+		{ id: "long.url", name: "Skip", repo_url: huge },
+		{ id: "long.command", name: "Skip", install_cmd: huge },
+		{ id: "a".repeat(300), name: "Oversized ID" },
+		{
+			id: "valid.one",
+			name: `  ${huge}  `,
+			category: huge,
+			description: huge,
+
+			author_name: huge,
+			author_github: 999,
+			notes: { bad: true },
+			verified_source: ["nope"],
+		},
+	]);
+	assert.equal(entries.length, 1);
+	const entry = entries[0]!;
+	assert.equal(entry.id, "valid.one");
+	assert.equal(entry.name.length, 200);
+	assert.equal(entry.category.length, 200);
+	assert.equal(entry.description.length, 2000);
+	assert.equal(entry.repoUrl.length, 0);
+	assert.equal(entry.installCmd.length, 0);
+	assert.equal(entry.authorName.length, 200);
+	assert.equal(entry.authorGithub, undefined);
+	assert.equal(entry.notes, undefined);
+	assert.equal(entry.checkedAt, undefined);
+});
+
+it("rejects oversized catalog responses and avoids caching an empty initial baseline", async () => {
+	const { existsSync } = await import("node:fs");
+	const { mkdtemp } = await import("node:fs/promises");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { CATALOG_MAX_BYTES, isNewArrival, MarketplaceClient } = await import("../catalog-client.ts");
+	const dir = await mkdtemp(path.join(os.tmpdir(), "mkt-test-"));
+	const cachePath = path.join(dir, "catalog.json");
+	const url = "https://example.test/plugins.json";
+
+	let mode: "oversized" | "empty" | "real" = "oversized";
+	const fetchFn = async () => {
+		if (mode === "oversized") {
+			return new Response(new Uint8Array(CATALOG_MAX_BYTES + 1), { status: 200 });
+		}
+		if (mode === "empty") {
+			return new Response(JSON.stringify([null, { id: 123 }]), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		return new Response(
+			JSON.stringify([
+				{ id: "a.one", name: "One" },
+				{ id: "b.two", name: "Two" },
+			]),
+			{ status: 200, headers: { "content-type": "application/json" } },
+		);
+	};
+	const client = new MarketplaceClient({
+		cachePath,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+		fetchFn,
+	});
+
+	await assert.rejects(() => client.getCatalogEntries(url, 12), /byte limit/);
+	assert.equal(existsSync(cachePath), false);
+
+	mode = "empty";
+	const empty = await client.getCatalogEntries(url, 12);
+	assert.equal(empty.entries.length, 0);
+	assert.equal(existsSync(cachePath), false);
+
+	// Next load fetches fresh immediately and baselines without badging everything New.
+	mode = "real";
+	const real = await client.getCatalogEntries(url, 12);
+	assert.equal(real.entries.length, 2);
+	assert.equal(isNewArrival(real.seen["a.one"], Date.now()), false);
+	assert.equal(isNewArrival(real.seen["b.two"], Date.now()), false);
+	assert.equal(existsSync(cachePath), true);
+});
+
+it("migrates legacy disk flood cohorts once without erasing valid badges on later shrink", async () => {
+	const { mkdtemp, readFile, writeFile } = await import("node:fs/promises");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { isNewArrival, MarketplaceClient } = await import("../catalog-client.ts");
+	const dir = await mkdtemp(path.join(os.tmpdir(), "mkt-test-"));
+	const cachePath = path.join(dir, "catalog.json");
+	const url = "https://example.test/plugins.json";
+	const now = Date.now();
+	const entry = (id: string) => ({
+		id,
+		name: id,
+		category: "Other",
+		description: "",
+		repoUrl: "",
+		installCmd: "",
+		authorName: "X",
+	});
+
+	// 1. Legacy schema-5 cache without `deflooded: true` has a 100-plugin flood cohort.
+	const legacyEntries = Array.from({ length: 200 }, (_, i) => entry(`p.${i}`));
+	const legacySeen: Record<string, number> = {};
+	for (let i = 0; i < 100; i++) legacySeen[`p.${i}`] = 0;
+	for (let i = 100; i < 200; i++) legacySeen[`p.${i}`] = now - 3_600_000;
+	await writeFile(
+		cachePath,
+		JSON.stringify({ schema: 5, url, fetchedAt: now, entries: legacyEntries, seen: legacySeen, previews: {} }),
+		"utf8",
+	);
+	const client1 = new MarketplaceClient({ cachePath, piRoamBin: "/nonexistent/pi-roam", backgroundPreviews: false });
+	const migrated = await client1.getCatalogEntries(url, 12);
+	assert.equal(Object.values(migrated.seen).filter((s) => isNewArrival(s, now)).length, 0);
+	const onDisk = JSON.parse(await readFile(cachePath, "utf8")) as { deflooded?: boolean };
+	assert.equal(onDisk.deflooded, true);
+
+	// 2. Migrated cache that later shrinks keeps valid badges across both refresh and reload.
+	const shrunkCachePath = path.join(dir, "shrunk.json");
+	const baseEntries = Array.from({ length: 1000 }, (_, i) => entry(`b.${i}`));
+	const baseSeen: Record<string, number> = {};
+	for (const e of baseEntries) baseSeen[e.id] = 0;
+	await writeFile(
+		shrunkCachePath,
+		JSON.stringify({
+			schema: 5,
+			url,
+			fetchedAt: now,
+			entries: baseEntries,
+			seen: baseSeen,
+			previews: {},
+			deflooded: true,
+		}),
+		"utf8",
+	);
+	let phase: "arrive" | "shrink" = "arrive";
+	const fetchFn = async () => {
+		const list =
+			phase === "arrive"
+				? [
+						...Array.from({ length: 1000 }, (_, i) => ({ id: `b.${i}`, name: `b.${i}` })),
+						...Array.from({ length: 60 }, (_, i) => ({ id: `n.${i}`, name: `n.${i}` })),
+					]
+				: [
+						...Array.from({ length: 440 }, (_, i) => ({ id: `b.${i}`, name: `b.${i}` })),
+						...Array.from({ length: 60 }, (_, i) => ({ id: `n.${i}`, name: `n.${i}` })),
+					];
+		return new Response(JSON.stringify(list), { status: 200, headers: { "content-type": "application/json" } });
+	};
+	const client2 = new MarketplaceClient({
+		cachePath: shrunkCachePath,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+		fetchFn,
+	});
+	const arrived = await client2.getCatalogEntries(url, 12, true);
+	assert.equal(Object.values(arrived.seen).filter((s) => isNewArrival(s, Date.now())).length, 60);
+	phase = "shrink";
+	const shrunk = await client2.getCatalogEntries(url, 12, true);
+	assert.equal(Object.values(shrunk.seen).filter((s) => isNewArrival(s, Date.now())).length, 60);
+	// Reloading from disk must still preserve all 60 valid badges.
+	const client3 = new MarketplaceClient({
+		cachePath: shrunkCachePath,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+	});
+	const reloaded = await client3.getCatalogEntries(url, 12);
+	assert.equal(Object.values(reloaded.seen).filter((s) => isNewArrival(s, Date.now())).length, 60);
+});
+
+it("stops sustained 503 README batches including fallbacks, respects Retry-After, and retains 429 behavior", async () => {
+	const { mkdtemp, writeFile } = await import("node:fs/promises");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const { MarketplaceClient, PREVIEW_MAX_BACKOFF_MS } = await import("../catalog-client.ts");
+	const { parseRetryAfterMs, README_503_STOP_THRESHOLD, ReadmeBatchState, resolvePreviewImage } = await import(
+		"../preview-images.ts"
+	);
+	const now = 1_800_000_000_000;
+	assert.equal(parseRetryAfterMs("120", now), 120_000);
+	assert.equal(parseRetryAfterMs(new Date(now + 90_000).toUTCString(), now), 90_000);
+	assert.equal(parseRetryAfterMs("invalid", now), undefined);
+
+	// Sequential shared state: stops at threshold without fetching fallback candidate.
+	const fetchedUrls: string[] = [];
+	const batch = new ReadmeBatchState(README_503_STOP_THRESHOLD);
+	const cache = new Map();
+	const always503 = async (u: string) => {
+		fetchedUrls.push(u);
+		return new Response("unavailable", { status: 503 });
+	};
+	const r1 = await resolvePreviewImage("https://github.com/acme/one", always503, cache, batch, now);
+	const r2 = await resolvePreviewImage("https://github.com/acme/two", always503, cache, batch, now);
+	const r3 = await resolvePreviewImage("https://github.com/acme/three", always503, cache, batch, now);
+	assert.equal(fetchedUrls.length, README_503_STOP_THRESHOLD);
+	assert.equal(r1.definitive, false);
+	assert.equal(r2.backedOff, true);
+	assert.equal(r3.backedOff, true);
+	assert.equal(batch.stopped, true);
+	assert.equal(batch.retryAfterMs, undefined);
+
+	// Batch 503 with Retry-After in MarketplaceClient: bounded fetches, honors Retry-After.
+	const dir = await mkdtemp(path.join(os.tmpdir(), "mkt-test-"));
+	const cachePath = path.join(dir, "catalog-503.json");
+	const url = "https://example.test/plugins.json";
+	const entries = Array.from({ length: 20 }, (_, i) => ({
+		id: `p.${i}`,
+		name: `P${i}`,
+		category: "Other",
+		description: "",
+		repoUrl: `https://github.com/acme/repo-${i}`,
+		installCmd: "",
+		authorName: "X",
+	}));
+	await writeFile(
+		cachePath,
+		JSON.stringify({ schema: 5, url, fetchedAt: now, entries, seen: {}, previews: {}, deflooded: true }),
+		"utf8",
+	);
+	let calls503 = 0;
+	const client503 = new MarketplaceClient({
+		cachePath,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+		fetchFn: async () => {
+			calls503++;
+			return new Response("busy", { status: 503, headers: { "retry-after": "7200" } });
+		},
+	});
+	const written503 = await client503.resolveMissingPreviews(url, entries, now);
+	assert.equal(written503, 20);
+	assert.ok(calls503 < 12, `expected bounded 503 fetches, got ${calls503}`);
+	// Still backed off at +1h (past default transient TTL) because Retry-After was 2h.
+	const callsBeforeWait = calls503;
+	assert.equal(await client503.resolveMissingPreviews(url, entries, now + 60 * 60 * 1000), 0);
+	assert.equal(calls503, callsBeforeWait);
+	// Retries after 2h Retry-After expires.
+	await client503.resolveMissingPreviews(url, entries, now + 7200_000 + 1);
+	assert.ok(calls503 > callsBeforeWait);
+
+	// 429 still stops immediately and bounds absurd Retry-After values.
+	const cachePath429 = path.join(dir, "catalog-429.json");
+	await writeFile(
+		cachePath429,
+		JSON.stringify({ schema: 5, url, fetchedAt: now, entries, seen: {}, previews: {}, deflooded: true }),
+		"utf8",
+	);
+	let calls429 = 0;
+	const client429 = new MarketplaceClient({
+		cachePath: cachePath429,
+		piRoamBin: "/nonexistent/pi-roam",
+		backgroundPreviews: false,
+		fetchFn: async () => {
+			calls429++;
+			return new Response("slow down", { status: 429, headers: { "retry-after": "999999999" } });
+		},
+	});
+	const written429 = await client429.resolveMissingPreviews(url, entries, now);
+	assert.equal(written429, 20);
+	assert.ok(calls429 <= 6, `expected immediate stop on 429, got ${calls429}`);
+	// Capped at PREVIEW_MAX_BACKOFF_MS: blocked before cap, retried after cap.
+	const calls429Before = calls429;
+	assert.equal(await client429.resolveMissingPreviews(url, entries, now + PREVIEW_MAX_BACKOFF_MS - 1), 0);
+	assert.equal(calls429, calls429Before);
+	await client429.resolveMissingPreviews(url, entries, now + PREVIEW_MAX_BACKOFF_MS + 1);
+	assert.ok(calls429 > calls429Before);
 });

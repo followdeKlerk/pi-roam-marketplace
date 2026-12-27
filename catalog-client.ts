@@ -12,6 +12,7 @@ import {
 	type FetchFn,
 	isProxyablePreviewUrl,
 	parseRepoUrl,
+	ReadmeBatchState,
 	type ReadmeOutcome,
 	resolvePreviewImage,
 } from "./preview-images.ts";
@@ -23,6 +24,12 @@ const execFileAsync = promisify(execFile);
 const EXEC_TIMEOUT_MS = 120_000;
 const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 20_000;
+export const CATALOG_MAX_BYTES = 8 * 1024 * 1024;
+export const CATALOG_MAX_ENTRIES = 10_000;
+const CATALOG_MAX_ID_LENGTH = 200;
+const CATALOG_MAX_SHORT_FIELD = 200;
+const CATALOG_MAX_URL_FIELD = 1_000;
+const CATALOG_MAX_TEXT_FIELD = 2_000;
 
 export interface RawCatalogEntry {
 	readonly id?: string;
@@ -70,6 +77,8 @@ export interface PreviewRecord {
 	readonly repoUrl: string;
 	/** Transient failure (offline, 5xx): retry after the short TTL instead of the long one. */
 	readonly transient?: boolean;
+	/** Optional server-directed backoff deadline (ms since epoch), e.g. from Retry-After. */
+	readonly retryAfter?: number;
 }
 
 interface DiskCache {
@@ -81,6 +90,8 @@ interface DiskCache {
 	readonly seen?: Readonly<Record<string, number>>;
 	/** Plugin ID -> cached preview-image resolution (schema 5). */
 	readonly previews?: Readonly<Record<string, PreviewRecord>>;
+	/** True once legacy pre-guard flood cohorts have been migrated off this cache. */
+	readonly deflooded?: boolean;
 }
 
 const CACHE_SCHEMA = 5;
@@ -90,6 +101,8 @@ export const PREVIEW_POSITIVE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const PREVIEW_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Transient failures retry after an hour. */
 export const PREVIEW_TRANSIENT_TTL_MS = 60 * 60 * 1000;
+/** Upper bound for honoring server Retry-After backoff headers (24 hours). */
+export const PREVIEW_MAX_BACKOFF_MS = 24 * 60 * 60 * 1000;
 /** Parallel README fetches while resolving previews in the background. */
 const PREVIEW_CONCURRENCY = 6;
 const PREVIEW_FETCH_TIMEOUT_MS = 10_000;
@@ -148,13 +161,17 @@ function sniffImageMime(bytes: Uint8Array): string | undefined {
 /** True when a cached preview record is still fresh enough to keep without refetching. */
 export function previewRecordFresh(record: PreviewRecord | undefined, repoUrl: string, now: number): boolean {
 	if (record === undefined || record.repoUrl !== repoUrl) return false;
+	if (record.checkedAt > now) return false;
+	if (record.transient === true && record.retryAfter !== undefined) {
+		return now < record.retryAfter;
+	}
 	const ttl =
 		record.transient === true
 			? PREVIEW_TRANSIENT_TTL_MS
 			: record.url !== undefined
 				? PREVIEW_POSITIVE_TTL_MS
 				: PREVIEW_NEGATIVE_TTL_MS;
-	return record.checkedAt <= now && now - record.checkedAt < ttl;
+	return now - record.checkedAt < ttl;
 }
 
 /** Keep only well-formed preview records from an untrusted cache file. */
@@ -177,11 +194,22 @@ function sanitizePreviews(raw: unknown): Record<string, PreviewRecord> {
 				continue;
 			}
 		}
+		let retryAfter: number | undefined;
+		if (record.transient === true && record.retryAfter !== undefined) {
+			if (
+				typeof record.retryAfter === "number" &&
+				Number.isFinite(record.retryAfter) &&
+				record.retryAfter >= record.checkedAt
+			) {
+				retryAfter = Math.min(record.retryAfter, record.checkedAt + PREVIEW_MAX_BACKOFF_MS);
+			}
+		}
 		previews[id] = {
 			...(url !== undefined ? { url } : {}),
 			checkedAt: record.checkedAt,
 			repoUrl: record.repoUrl,
 			...(record.transient === true ? { transient: true } : {}),
+			...(retryAfter !== undefined ? { retryAfter } : {}),
 		};
 	}
 	return previews;
@@ -251,8 +279,7 @@ export function mergeSeen(
 		else if (Object.hasOwn(prior, entry.id)) seen[entry.id] = Math.min(prior[entry.id] ?? 0, now);
 		else seen[entry.id] = unseenStamp;
 	}
-	// Also clear a flood stamped by an older version before the guard existed.
-	return defloodSeen(seen, entries.length, now) as Record<string, number>;
+	return seen;
 }
 
 /** True when a plugin first appeared within the badge window. Baseline (0) and future stamps are not new. */
@@ -288,30 +315,50 @@ export function requirementsFrom(description: string | undefined, notes: string 
 	return undefined;
 }
 
-/** Parse raw `data/plugins.json` array into normalized entries. */
+function cleanField(value: unknown, maxLength: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (trimmed === "") return undefined;
+	return trimmed.length > maxLength ? trimmed.slice(0, maxLength) : trimmed;
+}
+
+/** Parse raw `data/plugins.json` array into normalized entries, skipping malformed rows and bounding fields. */
 export function parseCatalog(raw: unknown): ParsedCatalogEntry[] {
-	const list = Array.isArray(raw) ? (raw as readonly RawCatalogEntry[]) : [];
+	const list = Array.isArray(raw) ? raw : [];
 	const out: ParsedCatalogEntry[] = [];
 	const seen = new Set<string>();
 	for (const item of list) {
-		const id = item.id?.trim();
-		const name = item.name?.trim();
-		if (!id || !name) continue;
+		if (out.length >= CATALOG_MAX_ENTRIES) break;
+		if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+		const row = item as Record<string, unknown>;
+		const id = typeof row.id === "string" ? row.id.trim() : "";
+		if (!id || id.length > CATALOG_MAX_ID_LENGTH) continue;
+		const name = cleanField(row.name, CATALOG_MAX_SHORT_FIELD);
+		if (!name) continue;
+		// Never shorten an install target into a different source.
+		if (
+			[row.repo_url, row.install_cmd].some(
+				(value) => value != null && (typeof value !== "string" || value.trim().length > CATALOG_MAX_URL_FIELD),
+			)
+		)
+			continue;
 		if (seen.has(id)) continue;
 		seen.add(id);
-		const authorGithub = item.author_github?.trim() || undefined;
-		const notes = item.notes?.trim() || undefined;
+		const description = cleanField(row.description, CATALOG_MAX_TEXT_FIELD) ?? "";
+		const authorGithub = cleanField(row.author_github, CATALOG_MAX_URL_FIELD);
+		const notes = cleanField(row.notes, CATALOG_MAX_TEXT_FIELD);
+		const verifiedSource = cleanField(row.verified_source, CATALOG_MAX_URL_FIELD);
 		const version = notes === undefined ? undefined : versionFromNotes(notes);
-		const checkedAt = checkedAtFrom(item.verified_source ?? undefined);
-		const requirements = requirementsFrom(item.description, notes);
+		const checkedAt = checkedAtFrom(verifiedSource);
+		const requirements = requirementsFrom(description || undefined, notes);
 		out.push({
 			id,
 			name,
-			category: item.category?.trim() || "Other",
-			description: item.description?.trim() || "",
-			repoUrl: item.repo_url?.trim() || "",
-			installCmd: item.install_cmd?.trim() || "",
-			authorName: item.author_name?.trim() || "Unknown",
+			category: cleanField(row.category, CATALOG_MAX_SHORT_FIELD) ?? "Other",
+			description,
+			repoUrl: cleanField(row.repo_url, CATALOG_MAX_URL_FIELD) ?? "",
+			installCmd: cleanField(row.install_cmd, CATALOG_MAX_URL_FIELD) ?? "",
+			authorName: cleanField(row.author_name, CATALOG_MAX_SHORT_FIELD) ?? "Unknown",
 			...(authorGithub !== undefined ? { authorGithub } : {}),
 			...(notes !== undefined ? { notes } : {}),
 			...(version !== undefined ? { version } : {}),
@@ -396,6 +443,7 @@ export class MarketplaceClient {
 	readonly #backgroundPreviews: boolean;
 	#memoryCache: DiskCache | undefined;
 	#previewRun: Promise<void> | undefined;
+	#previewBackoffUntil = 0;
 	readonly #previewBytes = new Map<
 		string,
 		{ readonly url: string; readonly at: number; readonly bytes?: Uint8Array; readonly mime?: string }
@@ -433,7 +481,8 @@ export class MarketplaceClient {
 				(parsed.schema === 3 || parsed.schema === 4 || parsed.schema === CACHE_SCHEMA) &&
 				parsed.url === url &&
 				typeof parsed.fetchedAt === "number" &&
-				Array.isArray(parsed.entries)
+				Array.isArray(parsed.entries) &&
+				parsed.entries.length > 0
 			) {
 				const entries = parsed.entries as ParsedCatalogEntry[];
 				const seen: Record<string, number> = Object.create(null) as Record<string, number>;
@@ -445,12 +494,13 @@ export class MarketplaceClient {
 					Object.assign(seen, mergeSeen(undefined, entries, parsed.fetchedAt));
 				}
 				// Schema 5 adds preview records; older caches migrate with an empty map,
-				// keeping the seen-map (and its New badges) exactly as it was. A badge
-				// flood stamped before the flood guard existed clears here, so a
-				// still-fresh cache does not keep showing it until the next refresh.
+				// keeping the seen-map (and its New badges) exactly as it was. Legacy
+				// pre-guard flood cohorts are cleared once on disk migration so later
+				// catalog shrinks cannot erase valid badges.
 				const previews =
 					parsed.schema === CACHE_SCHEMA ? sanitizePreviews(parsed.previews) : sanitizePreviews(undefined);
-				const deflooded = defloodSeen(seen, entries.length, Date.now());
+				const needsDefloodMigration = parsed.deflooded !== true;
+				const deflooded = needsDefloodMigration ? defloodSeen(seen, entries.length, Date.now()) : seen;
 				this.#memoryCache = {
 					schema: CACHE_SCHEMA,
 					url: parsed.url,
@@ -458,8 +508,11 @@ export class MarketplaceClient {
 					entries,
 					seen: deflooded,
 					previews,
+					deflooded: true,
 				};
-				if (parsed.schema !== CACHE_SCHEMA || deflooded !== seen) await this.saveDiskCache(this.#memoryCache);
+				if (parsed.schema !== CACHE_SCHEMA || needsDefloodMigration) {
+					await this.saveDiskCache(this.#memoryCache);
+				}
 				return this.#memoryCache;
 			}
 		} catch {
@@ -516,12 +569,21 @@ export class MarketplaceClient {
 			if (!response.ok) {
 				throw new Error(`HTTP ${response.status} fetching plugin directory`);
 			}
-			const json = (await response.json()) as unknown;
+			const bytes = await readCapped(response, CATALOG_MAX_BYTES);
+			if (bytes === undefined) {
+				throw new Error(`Plugin directory exceeded ${CATALOG_MAX_BYTES} byte limit`);
+			}
+			const json = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 			const entries = parseCatalog(json);
-			if (entries.length === 0 && cached !== undefined && cached.entries.length > 0) {
-				// A broken/empty directory response must not blank a working catalog.
-				this.#kickPreviewResolution(url, cached.entries);
-				return fromCache(cached);
+			if (entries.length === 0) {
+				if (cached !== undefined && cached.entries.length > 0) {
+					// A broken/empty directory response must not blank a working catalog.
+					this.#kickPreviewResolution(url, cached.entries);
+					return fromCache(cached);
+				}
+				// Avoid caching an empty initial baseline so the next load retries fresh
+				// and does not badge the first real catalog as all-new.
+				return { fetchedAt: Date.now(), entries: [], seen: {}, previews: {} };
 			}
 			const now = Date.now();
 			const seen = mergeSeen(cached?.seen, entries, now);
@@ -532,7 +594,15 @@ export class MarketplaceClient {
 				const record = cached?.previews?.[entry.id];
 				if (record !== undefined && record.repoUrl === entry.repoUrl) previews[entry.id] = record;
 			}
-			const next: DiskCache = { schema: CACHE_SCHEMA, url, fetchedAt: now, entries, seen, previews };
+			const next: DiskCache = {
+				schema: CACHE_SCHEMA,
+				url,
+				fetchedAt: now,
+				entries,
+				seen,
+				previews,
+				deflooded: true,
+			};
 			await this.saveDiskCache(next);
 			this.#kickPreviewResolution(url, entries);
 			return { fetchedAt: next.fetchedAt, entries: next.entries, seen, previews };
@@ -569,6 +639,7 @@ export class MarketplaceClient {
 		entries: readonly ParsedCatalogEntry[],
 		now: number = Date.now(),
 	): Promise<number> {
+		if (now < this.#previewBackoffUntil) return 0;
 		const cached = await this.loadDiskCache(url);
 		const existing = cached?.previews ?? {};
 		const pending = entries.filter(
@@ -578,18 +649,22 @@ export class MarketplaceClient {
 		if (pending.length === 0) return 0;
 
 		const readmeCache = new Map<string, Promise<ReadmeOutcome>>();
+		const batch = new ReadmeBatchState();
 		const resolved: Record<string, PreviewRecord> = Object.create(null) as Record<string, PreviewRecord>;
-		let rateLimited = false;
+		const backoffDeadline = (retryAfterMs: number | undefined): number | undefined => {
+			if (retryAfterMs === undefined || retryAfterMs <= 0) return undefined;
+			return now + Math.min(retryAfterMs, PREVIEW_MAX_BACKOFF_MS);
+		};
 		let cursor = 0;
 		const worker = async (): Promise<void> => {
-			while (!rateLimited && cursor < pending.length) {
+			while (!batch.stopped && cursor < pending.length) {
 				const entry = pending[cursor++];
 				if (entry === undefined) break;
-				const result = await resolvePreviewImage(entry.repoUrl, this.#fetchFn, readmeCache);
-				if (result.rateLimited === true) {
-					rateLimited = true;
+				const result = await resolvePreviewImage(entry.repoUrl, this.#fetchFn, readmeCache, batch, now);
+				if (result.rateLimited === true || result.backedOff === true) {
 					break;
 				}
+
 				resolved[entry.id] = {
 					...(result.url !== undefined ? { url: result.url } : {}),
 					checkedAt: now,
@@ -599,10 +674,15 @@ export class MarketplaceClient {
 			}
 		};
 		await Promise.all(Array.from({ length: Math.min(PREVIEW_CONCURRENCY, pending.length) }, () => worker()));
-		if (rateLimited) {
-			// Back off for an hour instead of re-bursting on the next catalog load.
+		if (batch.stopped) {
+			const retryAfter = backoffDeadline(batch.retryAfterMs);
+			const backoffUntil = retryAfter ?? now + PREVIEW_TRANSIENT_TTL_MS;
+			this.#previewBackoffUntil = Math.max(this.#previewBackoffUntil, backoffUntil);
+			// Back off remaining entries instead of re-bursting on the next catalog load.
 			for (const entry of pending) {
-				resolved[entry.id] ??= { checkedAt: now, repoUrl: entry.repoUrl, transient: true };
+				const currentRecord = resolved[entry.id];
+				if (currentRecord && !currentRecord.transient) continue;
+				resolved[entry.id] = { checkedAt: now, repoUrl: entry.repoUrl, transient: true, retryAfter: backoffUntil };
 			}
 		}
 		const written = Object.keys(resolved).length;

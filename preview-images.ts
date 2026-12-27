@@ -146,14 +146,82 @@ export type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
 const README_FETCH_TIMEOUT_MS = 8_000;
 const README_MAX_BYTES = 512 * 1024;
+/** Consecutive 503 responses before a README batch stops and backs off. */
+export const README_503_STOP_THRESHOLD = 3;
 
 export type ReadmeOutcome =
 	| { readonly kind: "ok"; readonly text: string; readonly finalUrl: string }
 	| { readonly kind: "missing" }
+	| { readonly kind: "unavailable"; readonly retryAfterMs?: number }
 	| { readonly kind: "transient" }
-	| { readonly kind: "rate-limited" };
+	| { readonly kind: "rate-limited"; readonly retryAfterMs?: number };
 
-async function fetchReadme(url: string, fetchFn: FetchFn): Promise<ReadmeOutcome> {
+/** Parse an HTTP Retry-After header (delay-seconds or HTTP-date) into milliseconds, or undefined. */
+export function parseRetryAfterMs(header: string | null | undefined, now: number = Date.now()): number | undefined {
+	if (!header) return undefined;
+	const trimmed = header.trim();
+	if (trimmed === "") return undefined;
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number.parseInt(trimmed, 10);
+		if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+		return seconds * 1000;
+	}
+	const dateMs = Date.parse(trimmed);
+	if (Number.isNaN(dateMs)) return undefined;
+	return Math.max(0, dateMs - now);
+}
+
+/** Shared circuit-breaker state across a batch of README fetches (including fallbacks). */
+export class ReadmeBatchState {
+	readonly maxConsecutive503: number;
+	#consecutive503 = 0;
+	#stopped = false;
+	#rateLimited = false;
+	#retryAfterMs: number | undefined;
+
+	constructor(maxConsecutive503: number = README_503_STOP_THRESHOLD) {
+		this.maxConsecutive503 = Math.max(1, maxConsecutive503);
+	}
+
+	get stopped(): boolean {
+		return this.#stopped;
+	}
+
+	get rateLimited(): boolean {
+		return this.#rateLimited;
+	}
+
+	get retryAfterMs(): number | undefined {
+		return this.#retryAfterMs;
+	}
+
+	#rememberRetryAfter(ms: number | undefined): void {
+		if (ms === undefined) return;
+		this.#retryAfterMs = this.#retryAfterMs === undefined ? ms : Math.max(this.#retryAfterMs, ms);
+	}
+
+	record(outcome: ReadmeOutcome): void {
+		if (outcome.kind === "rate-limited") {
+			this.#stopped = true;
+			this.#rateLimited = true;
+			this.#rememberRetryAfter(outcome.retryAfterMs);
+			return;
+		}
+		if (outcome.kind === "unavailable") {
+			this.#consecutive503++;
+			this.#rememberRetryAfter(outcome.retryAfterMs);
+			if (this.#consecutive503 >= this.maxConsecutive503 || (outcome.retryAfterMs ?? 0) > 0) {
+				this.#stopped = true;
+			}
+			return;
+		}
+		if (outcome.kind === "ok" || outcome.kind === "missing") {
+			this.#consecutive503 = 0;
+		}
+	}
+}
+
+async function fetchReadme(url: string, fetchFn: FetchFn, now: number): Promise<ReadmeOutcome> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), README_FETCH_TIMEOUT_MS);
 	try {
@@ -162,7 +230,14 @@ async function fetchReadme(url: string, fetchFn: FetchFn): Promise<ReadmeOutcome
 			signal: controller.signal,
 			redirect: "follow",
 		});
-		if (response.status === 429) return { kind: "rate-limited" };
+		if (response.status === 429) {
+			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now);
+			return { kind: "rate-limited", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+		}
+		if (response.status === 503) {
+			const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), now);
+			return { kind: "unavailable", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+		}
 		if (response.status === 404 || response.status === 410) return { kind: "missing" };
 		if (!response.ok) return { kind: "transient" };
 		// A redirect must stay on the raw host (renamed repos redirect within it).
@@ -213,6 +288,8 @@ export interface PreviewResolution {
 	readonly definitive: boolean;
 	/** True when GitHub rate-limited us; the caller should stop resolving further entries. */
 	readonly rateLimited?: boolean;
+	/** True when the batch stopped due to 429 or sustained 503s. */
+	readonly backedOff?: boolean;
 }
 
 /**
@@ -223,19 +300,30 @@ export async function resolvePreviewImage(
 	repoUrl: string,
 	fetchFn: FetchFn,
 	readmeCache: Map<string, Promise<ReadmeOutcome>> = new Map(),
+	batchState = new ReadmeBatchState(),
+	now: number = Date.now(),
 ): Promise<PreviewResolution> {
 	const ref = parseRepoUrl(repoUrl);
 	if (ref === undefined) return { definitive: true };
 	let sawTransient = false;
+	const stopped = (): PreviewResolution => ({
+		definitive: false,
+		backedOff: true,
+		...(batchState.rateLimited ? { rateLimited: true } : {}),
+	});
 	for (const candidate of readmeCandidates(ref)) {
+		if (batchState.stopped) return stopped();
 		let pending = readmeCache.get(candidate);
 		if (pending === undefined) {
-			pending = fetchReadme(candidate, fetchFn);
+			pending = fetchReadme(candidate, fetchFn, now).then((outcome) => {
+				batchState.record(outcome);
+				return outcome;
+			});
 			readmeCache.set(candidate, pending);
 		}
 		const outcome = await pending;
-		if (outcome.kind === "rate-limited") return { definitive: false, rateLimited: true };
-		if (outcome.kind === "transient") {
+		if (outcome.kind === "rate-limited") return { definitive: false, rateLimited: true, backedOff: true };
+		if (outcome.kind === "unavailable" || outcome.kind === "transient") {
 			sawTransient = true;
 			continue;
 		}
@@ -243,7 +331,7 @@ export async function resolvePreviewImage(
 		const image = extractPreviewImage(outcome.text, outcome.finalUrl);
 		if (image !== undefined) return { url: image, definitive: true };
 	}
-	return { definitive: !sawTransient };
+	return batchState.stopped ? stopped() : { definitive: !sawTransient };
 }
 
 /**
