@@ -434,3 +434,38 @@ it("serves preview bytes only for cached GitHub-hosted images, with type and siz
 	assert.ok(catalog.plugins.find((p) => p.id === "a.one")?.previewUrl?.endsWith("/a.one"));
 	assert.equal(catalog.plugins.find((p) => p.id === "b.two")?.previewUrl, undefined);
 });
+
+it("baselines bulk imports instead of flooding New badges, and clears an existing flood", async () => {
+	const { defloodSeen, isNewArrival, mergeSeen } = await import("../catalog-client.ts");
+	const now = 1_800_000_000_000;
+	const ids = (n: number, prefix: string) => Array.from({ length: n }, (_, i) => ({ id: `${prefix}.${i}` }));
+	// Ordinary arrivals still badge: 4 new on a 527 catalog.
+	const prior: Record<string, number> = {};
+	for (const e of ids(527, "old")) prior[e.id] = 0;
+	const small = mergeSeen(prior, [...ids(527, "old"), ...ids(4, "new")], now);
+	assert.equal(Object.values(small).filter((s) => isNewArrival(s, now)).length, 4);
+	// Bulk import: 422 new on top of 527 baselines silently.
+	const bulk = mergeSeen(prior, [...ids(527, "old"), ...ids(422, "bulk")], now);
+	assert.equal(Object.values(bulk).filter((s) => isNewArrival(s, now)).length, 0);
+	assert.equal(bulk["bulk.0"], 0);
+	// Boundary: 50 new is not a flood, 51 on a small catalog is (>50 and >10%).
+	const fifty = mergeSeen(prior, [...ids(527, "old"), ...ids(50, "fifty")], now);
+	assert.equal(Object.values(fifty).filter((s) => isNewArrival(s, now)).length, 50);
+	// Existing flood stamped by the old code: one cohort of 422 at one stamp
+	// clears, a small genuine cohort at another stamp keeps its badges.
+	const flooded: Record<string, number> = { ...bulk };
+	for (const e of ids(422, "bulk")) flooded[e.id] = now - 3_600_000;
+	for (const e of ids(4, "genuine")) flooded[e.id] = now - 86_400_000;
+	const cleaned = defloodSeen(flooded, 953, now);
+	assert.equal(cleaned["bulk.0"], 0);
+	assert.equal(isNewArrival(cleaned["genuine.0"], now), true);
+	// No flood -> same reference back (callers use this to skip persisting).
+	assert.equal(defloodSeen(cleaned, 953, now), cleaned);
+	// mergeSeen also clears a prior flood cohort on the next fetch.
+	const refetched = mergeSeen(flooded, [...ids(527, "old"), ...ids(422, "bulk")], now);
+	assert.equal(Object.values(refetched).filter((s) => isNewArrival(s, now)).length, 0);
+	// Hostile ID in a bulk import stays data, not a prototype.
+	const hostile = mergeSeen(prior, [...ids(527, "old"), { id: "__proto__" }, ...ids(100, "bulk")], now);
+	assert.equal(hostile["__proto__"], 0);
+	assert.equal(Object.getPrototypeOf(hostile), null);
+});

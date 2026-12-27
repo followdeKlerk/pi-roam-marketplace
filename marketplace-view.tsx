@@ -39,6 +39,9 @@ const ALL_CATEGORY = "__all__";
 const INSTALLED_CATEGORY = "__installed__";
 const UPDATES_CATEGORY = "__updates__";
 const NEW_CATEGORY = "__new__";
+/** Cards rendered at once; "Show more" reveals the next chunk. The catalog
+ * passed 900 plugins, and rendering every card made first open and typing jank. */
+export const RENDER_PAGE_SIZE = 120;
 
 function formatRelativeAge(fetchedAt: number | undefined, justNow: string, never: string): string {
 	if (!fetchedAt) return never;
@@ -136,6 +139,10 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		{ readonly currentName: string; readonly done: number; readonly total: number } | undefined
 	>(undefined);
 	const [failedPreviews, setFailedPreviews] = useState<ReadonlySet<string>>(new Set());
+	const [visibleState, setVisibleState] = useState<{ readonly key: string; readonly count: number }>({
+		key: "",
+		count: RENDER_PAGE_SIZE,
+	});
 	const [panel, setPanel] = useState<"publish" | "profiles" | undefined>(undefined);
 	const [publishFields, setPublishFields] = useState({
 		name: "",
@@ -267,6 +274,16 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 			sorted.sort((a, b) => Number(b.installed) - Number(a.installed) || a.name.localeCompare(b.name));
 		return sorted;
 	}, [plugins, query, category, sort, author, collection]);
+
+	// Render cap keyed by the filter signature: any filter change starts again
+	// from the first chunk, "Show more" extends the current signature only.
+	const filterKey = [query, category, sort, author?.key ?? "", collectionId ?? ""].join("\u0000");
+	// Adjusting state during render (React's pattern for derived resets): a
+	// filter change — including returning to a previously expanded filter —
+	// starts again from the first chunk.
+	if (visibleState.key !== filterKey) setVisibleState({ key: filterKey, count: RENDER_PAGE_SIZE });
+	const visibleCount = visibleState.key === filterKey ? visibleState.count : RENDER_PAGE_SIZE;
+	const visible = filtered.slice(0, visibleCount);
 
 	if (read === undefined) return null;
 
@@ -482,7 +499,8 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 
 				<div className={styles.metaRow}>
 					<span>
-						{filtered.length} / {plugins.length} {t("pluginsCount")} · {installedCount} {t("installedCount")}
+						{t("showing")} {visible.length} / {filtered.length} {t("pluginsCount")} · {installedCount}{" "}
+						{t("installedCount")}
 					</span>
 					<span>
 						{t("updatedLabel")} {formatRelativeAge(fetchedAt, t("justNow"), t("never"))} (auto every{" "}
@@ -889,7 +907,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 					<div className={styles.placeholder}>{t("noMatches")}</div>
 				) : (
 					<div className={styles.grid}>
-						{filtered.map((plugin) => {
+						{visible.map((plugin) => {
 							const isBusy = busyId === plugin.id;
 							const updateAvailable = hasUpdate(plugin);
 							return (
@@ -1047,6 +1065,19 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 						})}
 					</div>
 				)}
+				{visible.length < filtered.length ? (
+					<div className={styles.showMoreRow}>
+						<Button
+							data-marketplace-show-more=""
+							density="compact"
+							hierarchy="secondary"
+							onClick={() => setVisibleState({ key: filterKey, count: visibleCount + RENDER_PAGE_SIZE })}
+							type="button"
+						>
+							{t("showMore")} ({filtered.length - visible.length} {t("morePlugins")})
+						</Button>
+					</div>
+				) : null}
 			</div>
 		</div>
 	);

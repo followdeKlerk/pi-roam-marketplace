@@ -1,3 +1,10 @@
+## [0.7.0]
+
+### Fixed
+
+- "New" badge flood: when the directory adds a large batch at once (417 plugins in one commit on 2026-12-26), the batch now baselines silently instead of badging nearly half the store for 14 days. A flood already stamped by an older version clears on the next catalog load; ordinary arrivals still badge.
+- Rendering at 900+ plugins: the grid now renders the first 120 cards with a "Show more" button for the rest (resetting whenever search or filters change) and off-screen cards skip layout/paint. Counts stay honest ("Showing 120 / 949 plugins").
+
 ## [0.6.0]
 
 ### Added

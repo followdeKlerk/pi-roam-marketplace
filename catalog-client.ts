@@ -189,6 +189,41 @@ function sanitizePreviews(raw: unknown): Record<string, PreviewRecord> {
 
 /** How long a plugin keeps its "New" badge after first appearing in the catalog. */
 export const NEW_BADGE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+/**
+ * A bulk directory import (the directory added 417 plugins in one commit on
+ * 2026-12-26) must not badge half the store "New". When more than this many
+ * plugins — and more than this fraction of the catalog — appear in a single
+ * merge, they baseline silently instead of badging.
+ */
+export const NEW_BADGE_FLOOD_MIN = 50;
+export const NEW_BADGE_FLOOD_FRACTION = 0.1;
+
+function isBadgeFlood(count: number, total: number): boolean {
+	return count > NEW_BADGE_FLOOD_MIN && count > total * NEW_BADGE_FLOOD_FRACTION;
+}
+
+/**
+ * Clear an already-stamped badge flood: a cohort of plugins sharing one
+ * first-seen stamp (one merge stamped them all) that is flood-sized and still
+ * inside the badge window baselines to 0. Small cohorts and genuinely
+ * staggered arrivals keep their badges. Returns the input unchanged (same
+ * reference) when there is nothing to clear.
+ */
+export function defloodSeen(
+	seen: Readonly<Record<string, number>>,
+	total: number,
+	now: number,
+): Readonly<Record<string, number>> {
+	const cohorts = new Map<number, number>();
+	for (const stamp of Object.values(seen)) {
+		if (isNewArrival(stamp, now)) cohorts.set(stamp, (cohorts.get(stamp) ?? 0) + 1);
+	}
+	const flooded = new Set([...cohorts].filter(([, count]) => isBadgeFlood(count, total)).map(([stamp]) => stamp));
+	if (flooded.size === 0) return seen;
+	const out: Record<string, number> = Object.create(null) as Record<string, number>;
+	for (const [id, stamp] of Object.entries(seen)) out[id] = flooded.has(stamp) ? 0 : stamp;
+	return out;
+}
 
 /**
  * Merge a freshly fetched catalog into the seen-map.
@@ -203,14 +238,21 @@ export function mergeSeen(
 ): Record<string, number> {
 	// An empty fetch must not wipe history, or the next real fetch would badge everything.
 	if (entries.length === 0 && prior !== undefined) return { ...prior };
+	// A bulk import baselines silently; only ordinary arrivals badge.
+	const unseen = new Set<string>();
+	if (prior !== undefined) {
+		for (const entry of entries) if (!Object.hasOwn(prior, entry.id)) unseen.add(entry.id);
+	}
+	const unseenStamp = isBadgeFlood(unseen.size, entries.length) ? 0 : now;
 	// Null-prototype so an ID like "__proto__" is stored as data, not as a prototype.
 	const seen: Record<string, number> = Object.create(null) as Record<string, number>;
 	for (const entry of entries) {
 		if (prior === undefined) seen[entry.id] = 0;
-		else if (entry.id in prior) seen[entry.id] = Math.min(prior[entry.id] ?? 0, now);
-		else seen[entry.id] = now;
+		else if (Object.hasOwn(prior, entry.id)) seen[entry.id] = Math.min(prior[entry.id] ?? 0, now);
+		else seen[entry.id] = unseenStamp;
 	}
-	return seen;
+	// Also clear a flood stamped by an older version before the guard existed.
+	return defloodSeen(seen, entries.length, now) as Record<string, number>;
 }
 
 /** True when a plugin first appeared within the badge window. Baseline (0) and future stamps are not new. */
@@ -403,18 +445,21 @@ export class MarketplaceClient {
 					Object.assign(seen, mergeSeen(undefined, entries, parsed.fetchedAt));
 				}
 				// Schema 5 adds preview records; older caches migrate with an empty map,
-				// keeping the seen-map (and its New badges) exactly as it was.
+				// keeping the seen-map (and its New badges) exactly as it was. A badge
+				// flood stamped before the flood guard existed clears here, so a
+				// still-fresh cache does not keep showing it until the next refresh.
 				const previews =
 					parsed.schema === CACHE_SCHEMA ? sanitizePreviews(parsed.previews) : sanitizePreviews(undefined);
+				const deflooded = defloodSeen(seen, entries.length, Date.now());
 				this.#memoryCache = {
 					schema: CACHE_SCHEMA,
 					url: parsed.url,
 					fetchedAt: parsed.fetchedAt,
 					entries,
-					seen,
+					seen: deflooded,
 					previews,
 				};
-				if (parsed.schema !== CACHE_SCHEMA) await this.saveDiskCache(this.#memoryCache);
+				if (parsed.schema !== CACHE_SCHEMA || deflooded !== seen) await this.saveDiskCache(this.#memoryCache);
 				return this.#memoryCache;
 			}
 		} catch {

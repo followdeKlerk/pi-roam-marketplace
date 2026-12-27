@@ -85,6 +85,9 @@
 }
 
 .card {
+	/* Skip layout/paint for off-screen cards in a 900+ plugin grid. */
+	content-visibility: auto;
+	contain-intrinsic-size: auto 420px;
 	display: flex;
 	flex-direction: column;
 	border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
@@ -545,4 +548,10 @@
 
 .planBox p {
 	margin: 0;
+}
+
+.showMoreRow {
+	display: flex;
+	justify-content: center;
+	padding: 16px 0 4px;
 }

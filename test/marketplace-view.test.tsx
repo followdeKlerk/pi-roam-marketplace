@@ -20,9 +20,11 @@ function Page() {
 let page: PageStandIns;
 let lastInstalledId: string | undefined;
 let lastInstallArgs: { id: string; repoUrl: string; installCmd: string } | undefined;
+let fillerCount = 0;
 
 beforeEach(async () => {
 	lastInstalledId = undefined;
+	fillerCount = 0;
 	lastInstallArgs = undefined;
 	const catalogUrl = standInValue<string>(DEFAULT_MARKETPLACE_CONFIG.catalogUrl);
 	const refreshHours = standInValue<number>(DEFAULT_MARKETPLACE_CONFIG.refreshHours);
@@ -79,6 +81,17 @@ beforeEach(async () => {
 								installed: true,
 								installedSource: "dir:/home/ndk/GitHub/OmaRoam/omaroam-themes",
 							},
+							// Filler so the render cap has something to cap (153 total).
+							...Array.from({ length: fillerCount }, (_, i) => ({
+								id: `filler.plugin-${i}`,
+								name: `Filler plugin ${i}`,
+								category: "Filler",
+								description: "Filler entry for render-cap tests.",
+								repoUrl: `https://github.com/filler/plugin-${i}`,
+								installCmd: `pi-roam plugin install git:github.com/filler/plugin-${i}`,
+								authorName: "Filler Author",
+								installed: false,
+							})),
 						],
 					}),
 					installPlugin: async ({ id, repoUrl, installCmd }) => {
@@ -322,5 +335,31 @@ it("generates a publish submission and exports/imports an install profile", asyn
 			document.querySelector("[data-marketplace-status]")?.textContent?.includes("1/1 installed from profile"),
 		),
 	);
+	assert.deepEqual(page.errors, []);
+});
+
+it("caps rendered cards, reveals more on demand, and resets on filter change", async () => {
+	await page.screen.findByText("Bash approvals");
+	// Grow the catalog past the cap, then refresh so it reloads with filler.
+	fillerCount = 150;
+	const refresh = document.querySelector<HTMLButtonElement>("[data-marketplace-refresh]");
+	assert.ok(refresh !== null, "refresh button");
+	await page.user.click(refresh);
+	const cards = () => document.querySelectorAll("[data-marketplace-plugin]").length;
+	await waitFor(() => assert.equal(cards(), 120));
+	const showMore = document.querySelector<HTMLButtonElement>("[data-marketplace-show-more]");
+	assert.ok(showMore !== null, "show more button");
+	assert.ok(showMore.textContent?.includes("33 more"), showMore.textContent ?? "");
+	await page.user.click(showMore);
+	await waitFor(() => assert.equal(cards(), 153));
+	assert.equal(document.querySelector("[data-marketplace-show-more]"), null);
+	// Changing the category filter resets back to the first chunk.
+	const category = document.querySelector<HTMLSelectElement>("[data-marketplace-category]");
+	assert.ok(category !== null);
+	await page.user.selectOptions(category, "Filler");
+	await waitFor(() => assert.equal(cards(), 120));
+	await page.user.selectOptions(category, "__all__");
+	await waitFor(() => assert.equal(cards(), 120));
+	assert.ok(document.querySelector("[data-marketplace-show-more]") !== null);
 	assert.deepEqual(page.errors, []);
 });
