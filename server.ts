@@ -5,6 +5,7 @@ import { Http, type HttpResponse, thingServer } from "@earendil-works/pi-roam/v1
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { MarketplaceClient } from "./catalog-client.ts";
 import { DEFAULT_MARKETPLACE_CONFIG, MarketplaceKind } from "./contract.ts";
+import { reviewedEntry } from "./install-spec.ts";
 import { marketplacePlugin, PREVIEW_ROUTE } from "./plugin.ts";
 import { MarketplaceStore, serveStore } from "./store.ts";
 
@@ -97,8 +98,47 @@ export default defineFacet((host) => {
 					return { ...catalog, plugins };
 				},
 
+				listSaved: async (_input, ctx) => {
+					const principal = ctx.principal;
+					if (principal?.kind !== "person") return { ids: [] };
+					return store.listSaved(
+						{
+							thing,
+							person: principal.person,
+						},
+						ctx,
+					);
+				},
+
+				setSaved: async ({ id, saved, catalogUrl }, ctx) => {
+					const principal = ctx.principal;
+					if (principal?.kind !== "person") {
+						throw new Error("Saved bookmarks are only available for people");
+					}
+					return store.setSaved(
+						{
+							thing,
+							person: principal.person,
+							id,
+							saved,
+							catalogUrl,
+						},
+						ctx,
+					);
+				},
+
 				installPlugin: async ({ id, repoUrl, installCmd }, ctx) => {
-					return client.installPlugin({ id, repoUrl, installCmd }, ctx.abortSignal);
+					const cfg = configOf();
+					const { entries } = await client.getCatalogEntries(
+						cfg.catalogUrl,
+						cfg.refreshHours,
+						false,
+						ctx.abortSignal,
+					);
+					if (cfg.catalogUrl !== configOf().catalogUrl)
+						throw new Error("Directory changed. Review the installation again.");
+					const entry = reviewedEntry(entries, { id, repoUrl, installCmd });
+					return client.installPlugin(entry, ctx.abortSignal);
 				},
 
 				removePlugin: async ({ source }, ctx) => {

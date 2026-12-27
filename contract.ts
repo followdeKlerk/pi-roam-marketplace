@@ -82,12 +82,27 @@ export const RemoveResult = obj({
 });
 export type RemoveResult = Static<typeof RemoveResult>;
 
+/** Maximum number of saved plugin IDs per person, directory, and catalog URL. */
+export const MAX_SAVED_IDS = 200;
+
+export const SavedResult = obj({
+	ids: arr(str()),
+});
+export type SavedResult = Static<typeof SavedResult>;
+
+export const SetSavedInput = obj({
+	id: str(),
+	saved: bool(),
+	catalogUrl: str(),
+});
+export type SetSavedInput = Static<typeof SetSavedInput>;
+
 /** View ID for the built-in Marketplace browser view. */
 export const MarketplaceView = marketplacePlugin.view("browse");
 
 /**
- * Marketplace kind: seeded once in Pi so you can browse, search, and one-click install
- * community plugins from pi-roam-directory with 12-hour auto-updates.
+ * Marketplace kind: seeded once in Pi so you can browse, review and install
+ * community plugins from pi-roam-directory with 12-hour catalog refreshes.
  */
 export const MarketplaceKind = marketplacePlugin.thing("directory", {
 	version: 1,
@@ -96,6 +111,8 @@ export const MarketplaceKind = marketplacePlugin.thing("directory", {
 	state: MARKETPLACE_CONFIG_FIELDS,
 	methods: {
 		listCatalog: method(obj({ refresh: opt(bool()) }), CatalogResult),
+		listSaved: method(obj({}), SavedResult),
+		setSaved: method(SetSavedInput, SavedResult),
 		installPlugin: method(
 			obj({
 				id: str(),
@@ -111,7 +128,7 @@ export const MarketplaceKind = marketplacePlugin.thing("directory", {
 	ticks: {
 		read: {
 			label: messages.message("tickRead"),
-			gives: ["catalogUrl", "refreshHours", "listCatalog"],
+			gives: ["catalogUrl", "refreshHours", "listCatalog", "listSaved", "setSaved"],
 			atLeast: viewer,
 		},
 		edit: {

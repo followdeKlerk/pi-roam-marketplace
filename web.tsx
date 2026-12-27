@@ -15,6 +15,7 @@ import { useState } from "react";
 import { clampRefreshHours, MarketplaceKind, MarketplaceView } from "./contract.ts";
 import { MarketplaceBrowseView, VIEW_READ } from "./marketplace-view.tsx";
 import { messages } from "./messages.ts";
+import { marketplaceRoute } from "./share.ts";
 
 export default defineFacet((_host, self) => {
 	thingPage(self, MarketplaceKind, {
@@ -26,6 +27,7 @@ export default defineFacet((_host, self) => {
 				title: messages.message("viewTitle"),
 				area: "main",
 				component: MarketplaceBrowseView,
+				route: marketplaceRoute,
 				read: VIEW_READ,
 			},
 		],

@@ -883,3 +883,120 @@
 		min-height: 40px;
 	}
 }
+
+.sharedHeader,
+.reviewActions,
+.cardLinks {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 12px;
+	min-width: 0;
+}
+.sharedHeader {
+	grid-column: 1 / -1;
+	justify-content: space-between;
+}
+.textAction,
+.reviewActions button {
+	background: none;
+	border: 0;
+	color: inherit;
+	cursor: pointer;
+	font: inherit;
+	font-size: 0.82rem;
+	padding: 4px 0;
+	min-height: 34px;
+}
+.textAction:hover,
+.reviewActions a:hover {
+	text-decoration: underline;
+}
+.textAction[aria-pressed="true"] {
+	font-weight: 650;
+	color: var(--semantic-color-text-primary, currentColor);
+	text-decoration: underline;
+	text-underline-offset: 4px;
+}
+.reviewDialog,
+.updateReview {
+	box-sizing: border-box;
+	font: inherit;
+	font-size: 0.9rem;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+	color: inherit;
+	background: var(--semantic-color-background-canvas, Canvas);
+	border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+	border-radius: 12px;
+	padding: 16px;
+}
+.reviewDialog {
+	width: min(32rem, calc(100% - 24px));
+	max-height: 85dvh;
+	margin: auto;
+	overflow: auto;
+}
+.reviewDialog::backdrop {
+	background: rgb(0 0 0 / 46%);
+}
+.updateReview {
+	margin-bottom: 16px;
+}
+.reviewDialog h2,
+.updateReview h2 {
+	margin: 0;
+	font-size: 1.08rem;
+}
+.reviewDialog p,
+.updateReview p {
+	margin: 6px 0 12px;
+}
+.reviewDialog ul,
+.updateReview ul {
+	padding: 0;
+	list-style: none;
+	margin: 0;
+}
+.reviewItem {
+	padding: 10px 0;
+	border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+.reviewItem code {
+	font-size: 0.84rem;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.reviewActions {
+	justify-content: flex-end;
+	margin-top: 10px;
+}
+.reviewActions button {
+	padding: 6px 12px;
+	border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+	border-radius: 7px;
+	min-height: 40px;
+}
+.reviewActions button:last-child {
+	font-weight: 600;
+	background: color-mix(in srgb, var(--color-accent, #0a84ff) 14%, transparent);
+}
+.reviewActions a {
+	color: inherit;
+}
+.reviewActions button:disabled,
+.textAction:disabled {
+	opacity: 0.55;
+	cursor: default;
+}
+@container marketplace (max-width: 680px) {
+	.textAction,
+	.reviewActions a {
+		min-height: 44px;
+		display: inline-flex;
+		align-items: center;
+	}
+	.cardLinks {
+		gap: 6px 14px;
+	}
+}

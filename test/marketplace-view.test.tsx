@@ -4,7 +4,7 @@ import { afterEach, beforeEach, it } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
 import { ids } from "@earendil-works/pi-roam/v1/testing";
 import { type PageStandIns, pageStandIns, standIn, standInValue } from "@earendil-works/pi-roam/v1/testing/page";
-import { PageView, usePageView } from "@earendil-works/pi-roam/v1/web";
+import { navigate, PageView, usePageView } from "@earendil-works/pi-roam/v1/web";
 import { waitFor } from "@testing-library/dom";
 import { type CatalogPlugin, DEFAULT_MARKETPLACE_CONFIG, MarketplaceKind, MarketplaceView } from "../contract.ts";
 import { PREVIEW_ROUTE } from "../plugin.ts";
@@ -32,6 +32,7 @@ beforeEach(async () => {
 	catalogOverride = undefined;
 	onUpdatePlugin = undefined;
 	catalogUrl = standInValue<string>(DEFAULT_MARKETPLACE_CONFIG.catalogUrl);
+	const saves = new Set<string>();
 	const refreshHours = standInValue<number>(DEFAULT_MARKETPLACE_CONFIG.refreshHours);
 
 	page = await pageStandIns(
@@ -46,6 +47,12 @@ beforeEach(async () => {
 				standIn(MarketplaceKind, ({ self }) => ({
 					catalogUrl: () => catalogUrl.watch(self),
 					refreshHours: () => refreshHours.watch(self),
+					listSaved: async () => ({ ids: [...saves] }),
+					setSaved: async ({ id, saved }) => {
+						if (saved) saves.add(id);
+						else saves.delete(id);
+						return { ids: [...saves] };
+					},
 					listCatalog: async () => ({
 						fetchedAt: Date.now(),
 						plugins:
@@ -123,6 +130,7 @@ beforeEach(async () => {
 			],
 			builtIns: ["things", "transcript", "mentions", "preferences", "coding"],
 			facets: [{ name: "ndk.marketplace", facet: marketplaceWeb }],
+			publicBase: "https://pi.example",
 			address: `/w/${pi}/t/${directory}?view=${MarketplaceView}`,
 		},
 		context,
@@ -130,6 +138,12 @@ beforeEach(async () => {
 	page.render(<Page />);
 });
 afterEach(() => page.close(context));
+async function confirmReview() {
+	const confirm = document.querySelector<HTMLButtonElement>("[data-marketplace-confirm]");
+	assert.ok(confirm);
+	assert.equal(confirm.disabled, false);
+	await page.user.click(confirm);
+}
 
 it("lists plugins, filters by search, and installs a plugin", async () => {
 	await page.screen.findByText("Bash approvals");
@@ -143,6 +157,12 @@ it("lists plugins, filters by search, and installs a plugin", async () => {
 	const installBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-install="badlogic.approvals"]');
 	assert.ok(installBtn !== null, "install button");
 	await page.user.click(installBtn);
+	assert.equal(lastInstalledId, undefined);
+	assert.ok(document.querySelector("dialog")?.textContent?.includes("https://github.com/badlogic/pi-roam-approvals"));
+	await page.user.click(page.screen.getByText("Cancel"));
+	assert.equal(lastInstalledId, undefined);
+	await page.user.click(installBtn);
+	await confirmReview();
 
 	await waitFor(() => assert.equal(lastInstalledId, "badlogic.approvals"));
 	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-remove="badlogic.approvals"]') !== null));
@@ -221,6 +241,7 @@ it("shows preview images with generated fallbacks, and installs a collection wit
 	const installAll = document.querySelector<HTMLButtonElement>("[data-marketplace-install-all]");
 	assert.ok(installAll !== null, "install all button");
 	await page.user.click(installAll);
+	await confirmReview();
 	await waitFor(() =>
 		assert.ok(
 			document.querySelector("[data-marketplace-status]")?.textContent?.includes("1/2 installed from Starter pack"),
@@ -335,6 +356,7 @@ it("generates a publish submission and exports/imports an install profile", asyn
 	const confirm = document.querySelector<HTMLButtonElement>("[data-marketplace-profile-confirm]");
 	assert.ok(confirm !== null, "confirm button");
 	await page.user.click(confirm);
+	await confirmReview();
 	await waitFor(() => assert.equal(lastInstalledId, "badlogic.approvals"));
 	assert.deepEqual(lastInstallArgs, {
 		id: "badlogic.approvals",
@@ -509,12 +531,14 @@ it("clears stale installedVersion on remove/reinstall and reconciles shared-sour
 	const removeBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-remove="omaroam.themes"]');
 	assert.ok(removeBtn !== null);
 	await page.user.click(removeBtn);
+	await confirmReview();
 	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-install="omaroam.themes"]') !== null));
 	assert.equal(document.querySelector("[data-marketplace-updates-banner]"), null);
 
 	const installBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-install="omaroam.themes"]');
 	assert.ok(installBtn !== null);
 	await page.user.click(installBtn);
+	await confirmReview();
 	await waitFor(() => assert.ok(document.querySelector('[data-marketplace-remove="omaroam.themes"]') !== null));
 	assert.equal(
 		document.querySelector('[data-marketplace-plugin="omaroam.themes"] [data-marketplace-update-badge]'),
@@ -574,6 +598,11 @@ it("clears stale installedVersion on remove/reinstall and reconciles shared-sour
 	const updateBtn = document.querySelector<HTMLButtonElement>('[data-marketplace-update="mono.a"]');
 	assert.ok(updateBtn !== null);
 	await page.user.click(updateBtn);
+	assert.ok(
+		document.querySelector("dialog")?.textContent?.includes("mono.b") ||
+			document.querySelectorAll("dialog li").length === 2,
+	);
+	await confirmReview();
 	await waitFor(() =>
 		assert.equal(document.querySelector('[data-marketplace-plugin="mono.a"] [data-marketplace-update-badge]'), null),
 	);
@@ -618,5 +647,111 @@ it("exposes mobile controls, preserves selections when collapsed, and clears an 
 	await page.user.click(profiles);
 	assert.equal(toggle.getAttribute("aria-expanded"), "false");
 	assert.ok(document.querySelector("[data-marketplace-profiles-panel]"));
+	assert.deepEqual(page.errors, []);
+});
+
+it("saves and unsaves without installing, and preserves missing entries for removal", async () => {
+	await page.screen.findByText("Bash approvals");
+	const save = () => document.querySelector<HTMLButtonElement>('[data-marketplace-save-plugin="badlogic.approvals"]');
+	await waitFor(() => assert.ok(save()));
+	await page.user.click(save()!);
+	await waitFor(() => assert.equal(save()?.getAttribute("aria-pressed"), "true"));
+	const category = document.querySelector<HTMLSelectElement>("[data-marketplace-category]")!;
+	await page.user.selectOptions(category, "__saved__");
+	assert.equal(document.querySelectorAll("[data-marketplace-plugin]").length, 1);
+	catalogOverride = () => [];
+	await page.user.click(document.querySelector("[data-marketplace-refresh]")!);
+	await page.user.click(await page.screen.findByText("Unsave"));
+	await waitFor(() => assert.equal(page.screen.queryByText("Unsave"), null));
+	assert.equal(lastInstalledId, undefined);
+	assert.deepEqual(page.errors, []);
+});
+
+it("copies a Pi route that opens one exact plugin and never installs or changes catalog", async () => {
+	await page.screen.findByText("Bash approvals");
+	let copied = "";
+	Object.defineProperty(navigator, "clipboard", {
+		configurable: true,
+		value: {
+			writeText: async (s: string) => {
+				copied = s;
+			},
+		},
+	});
+	const btn = () => document.querySelector<HTMLButtonElement>('[data-marketplace-share="badlogic.approvals"]');
+	await waitFor(() => assert.ok(btn()));
+	await page.user.click(btn()!);
+	await waitFor(() => assert.ok(copied.startsWith("https://pi.example/"), copied));
+	const url = new URL(copied);
+	assert.ok(url.pathname.endsWith("/-/plugin/id-badlogic.approvals"), copied);
+	assert.equal(url.searchParams.get("view"), MarketplaceView);
+	navigate(url.pathname + url.search);
+	await page.screen.findByText("Shared plugin");
+	await page.screen.findByText("Bash approvals");
+	assert.equal(document.querySelectorAll("[data-marketplace-plugin]").length, 1);
+	navigate(url.pathname.replace("badlogic.approvals", "missing.plugin") + url.search);
+	await page.screen.findByText(/Not in this directory: missing.plugin/);
+	await page.user.click(document.querySelector("[data-marketplace-browse-all]")!);
+	await page.screen.findByText("OmaThemes");
+	assert.equal(lastInstalledId, undefined);
+	assert.equal(document.querySelector("dialog"), null);
+	assert.deepEqual(page.errors, []);
+});
+
+it("reviews each source once, links upstream releases, and only updates after confirmation", async () => {
+	await page.screen.findByText("OmaThemes");
+	let updates = 0;
+	onUpdatePlugin = () => {
+		updates++;
+	};
+	await page.user.click(document.querySelector("[data-marketplace-view-updates]")!);
+	assert.ok(document.querySelector('a[href="https://github.com/claudejaune/OmaRoam/releases"]'));
+	await page.user.click(document.querySelector('[data-marketplace-review-update="omaroam.themes"]')!);
+	assert.equal(updates, 0);
+	await confirmReview();
+	await waitFor(() => assert.equal(updates, 1));
+	assert.deepEqual(page.errors, []);
+});
+
+it("previews monorepo subdirectories, requirements and npm sources; blocks unresolved installs", async () => {
+	await page.screen.findByText("Bash approvals");
+	const base = {
+		name: "Example",
+		description: "Example",
+		category: "Tools",
+		authorName: "Test",
+		installed: false,
+		repoUrl: "",
+		installCmd: "",
+	};
+	catalogOverride = () => [
+		{
+			...base,
+			id: "a.one",
+			repoUrl: "https://github.com/acme/mono/tree/main/packages/sample",
+			requirements: "Requires a test account.",
+			installCmd: "pi-roam plugin install <checkout>",
+		},
+		{ ...base, id: "a.two", installCmd: "pi-roam plugin install npm:@acme/demo" },
+		{ ...base, id: "a.unsupported" },
+	];
+	await page.user.click(document.querySelector("[data-marketplace-refresh]")!);
+	for (const [id, expected] of [
+		["a.one", ["https://github.com/acme/mono.git", "packages/sample", "Requires a test account."]],
+		["a.two", ["npm:@acme/demo"]],
+		["a.unsupported", ["Unsupported source"]],
+	] as const) {
+		const selector = `[data-marketplace-install="${id}"]`;
+		await waitFor(() => assert.ok(document.querySelector(selector)));
+		await page.user.click(document.querySelector(selector)!);
+		const content = document.querySelector("dialog")?.textContent ?? "";
+		for (const match of expected) assert.ok(content.includes(match), content);
+		assert.equal(
+			document.querySelector<HTMLButtonElement>("[data-marketplace-confirm]")?.disabled,
+			id === "a.unsupported",
+		);
+		await page.user.click(document.querySelector("[data-marketplace-cancel]")!);
+	}
+	assert.equal(lastInstalledId, undefined);
 	assert.deepEqual(page.errors, []);
 });

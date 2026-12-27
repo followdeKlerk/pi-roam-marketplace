@@ -751,3 +751,19 @@ it("stops sustained 503 README batches including fallbacks, respects Retry-After
 	await client429.resolveMissingPreviews(url, entries, now + PREVIEW_MAX_BACKOFF_MS + 1);
 	assert.ok(calls429 > calls429Before);
 });
+
+it("only installs the exact catalog source that was reviewed", async () => {
+	const { reviewedEntry } = await import("../install-spec.ts");
+	const entry = {
+		id: "a.one",
+		repoUrl: "https://github.com/acme/one",
+		installCmd: "pi-roam plugin install npm:sample",
+	};
+	assert.equal(reviewedEntry([entry], { ...entry }), entry);
+	for (const changed of [
+		{ id: "other" },
+		{ repoUrl: "https://github.com/acme/two" },
+		{ installCmd: "pi-roam plugin install npm:other" },
+	])
+		assert.throws(() => reviewedEntry([entry], { ...entry, ...changed }), /review again/);
+});
