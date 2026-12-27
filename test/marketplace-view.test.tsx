@@ -587,3 +587,36 @@ it("clears stale installedVersion on remove/reinstall and reconciles shared-sour
 	);
 	assert.deepEqual(page.errors, []);
 });
+
+it("exposes mobile controls, preserves selections when collapsed, and clears an empty result", async () => {
+	await page.screen.findByText("Bash approvals");
+	const toggle = document.querySelector<HTMLButtonElement>("[data-marketplace-filters-toggle]");
+	const controls = document.querySelector("[data-marketplace-secondary-controls]");
+	const category = document.querySelector<HTMLSelectElement>("[data-marketplace-category]");
+	const search = document.querySelector<HTMLInputElement>("[data-marketplace-search]");
+	assert.ok(toggle && controls && category && search);
+	assert.equal(toggle.getAttribute("aria-controls"), controls.id);
+	assert.equal(toggle.getAttribute("aria-expanded"), "false");
+	toggle.focus();
+	await page.user.keyboard("{Enter}");
+	assert.equal(toggle.getAttribute("aria-expanded"), "true");
+	assert.equal(controls.getAttribute("data-open"), "true");
+	await page.user.selectOptions(category, "__installed__");
+	await page.user.click(toggle);
+	assert.equal(controls.getAttribute("data-open"), "false");
+	assert.equal(category.value, "__installed__");
+	assert.equal(document.querySelectorAll("[data-marketplace-plugin]").length, 1);
+	await page.user.type(search, "approvals");
+	await page.user.click(await page.screen.findByText("Clear search and filters"));
+	assert.equal(search.value, "");
+	assert.equal(document.activeElement, search);
+	assert.equal(category.value, "__all__");
+	assert.equal(document.querySelectorAll("[data-marketplace-plugin]").length, 3);
+	await page.user.click(toggle);
+	const profiles = document.querySelector<HTMLButtonElement>("[data-marketplace-profiles-toggle]");
+	assert.ok(profiles);
+	await page.user.click(profiles);
+	assert.equal(toggle.getAttribute("aria-expanded"), "false");
+	assert.ok(document.querySelector("[data-marketplace-profiles-panel]"));
+	assert.deepEqual(page.errors, []);
+});

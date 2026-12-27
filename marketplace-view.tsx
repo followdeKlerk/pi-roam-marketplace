@@ -10,7 +10,7 @@ import {
 	useAction,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import { COLLECTIONS, collectionById } from "./collections.ts";
 import {
 	authorKey,
@@ -170,6 +170,8 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 	const [profileProgress, setProfileProgress] = useState<
 		{ readonly currentName: string; readonly done: number; readonly total: number } | undefined
 	>(undefined);
+	const [filtersOpen, setFiltersOpen] = useState(false);
+	const filtersPanelId = useId();
 	const listRef = useRef<HTMLDivElement>(null);
 	const pendingFocusIdRef = useRef<string | undefined>(undefined);
 	const [liveAnnouncement, setLiveAnnouncement] = useState("");
@@ -482,54 +484,45 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 		setStatusNote(failures.length === 0 ? summary : `${summary}\n${t("installAllFailed")}:\n${failures.join("\n")}`);
 	};
 
+	const clearFilters = (nextCategory: string) => {
+		setQuery("");
+		setAuthor(undefined);
+		setCollectionId(undefined);
+		setCategory(nextCategory);
+		setFiltersOpen(false);
+	};
+	const activeFilterCount =
+		(category !== ALL_CATEGORY ? 1 : 0) + (sort !== "catalog" ? 1 : 0) + (collection !== undefined ? 1 : 0);
+	const hasBanners =
+		collection !== undefined ||
+		(updateCount > 0 && category !== UPDATES_CATEGORY) ||
+		author !== undefined ||
+		Boolean(statusNote) ||
+		Boolean(catalogAction.error ?? mutateAction.error);
+
 	return (
 		<div className={styles.root} data-marketplace-root="">
 			<div className={styles.header}>
-				<div className={styles.controlsRow}>
-					<Input
-						className={styles.searchInput}
-						data-marketplace-search=""
-						onValueChange={setQuery}
-						placeholder={t("searchPlaceholder")}
-						value={query}
-					/>
-					<select
-						aria-label={t("allCategories")}
-						className={styles.categorySelect}
-						data-marketplace-category=""
-						onChange={(e) => setCategory(e.target.value)}
-						value={category}
+				<Input
+					className={styles.searchInput}
+					data-marketplace-search=""
+					aria-label={t("searchLabel")}
+					onValueChange={setQuery}
+					placeholder={t("searchPlaceholder")}
+					value={query}
+				/>
+				<div className={styles.primaryActions}>
+					<button
+						aria-controls={filtersPanelId}
+						aria-expanded={filtersOpen}
+						className={styles.filtersToggle}
+						data-marketplace-filters-toggle=""
+						onClick={() => setFiltersOpen((prev) => !prev)}
+						type="button"
 					>
-						<option value={ALL_CATEGORY}>
-							{t("allCategories")} ({plugins.length})
-						</option>
-						<option value={INSTALLED_CATEGORY}>
-							{t("installedOnly")} ({installedCount})
-						</option>
-						<option value={UPDATES_CATEGORY}>
-							{t("updatesOnly")} ({updateCount})
-						</option>
-						<option value={NEW_CATEGORY}>
-							{t("newOnly")} ({newCount})
-						</option>
-						{categories.map(([cat, count]) => (
-							<option key={cat} value={cat}>
-								{cat} ({count})
-							</option>
-						))}
-					</select>
-					<select
-						aria-label={t("sortLabel")}
-						className={styles.categorySelect}
-						data-marketplace-sort=""
-						onChange={(e) => setSort(e.target.value)}
-						value={sort}
-					>
-						<option value="catalog">{t("sortCatalog")}</option>
-						<option value="name">{t("sortName")}</option>
-						<option value="version">{t("sortVersion")}</option>
-						<option value="installed">{t("sortInstalled")}</option>
-					</select>
+						<span>{t("filtersToggle")}</span>
+						{activeFilterCount > 0 ? <span className={styles.filtersCount}>{activeFilterCount}</span> : null}
+					</button>
 					<IconButton
 						aria-label={t("refresh")}
 						className={styles.refreshBtn}
@@ -544,158 +537,211 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 						<RefreshIcon size={18} />
 					</IconButton>
 				</div>
-
-				<div className={styles.metaRow}>
-					<span>
-						{t("showing")} {visible.length} / {filtered.length} {t("pluginsCount")} · {installedCount}{" "}
-						{t("installedCount")}
-					</span>
-					<span>
-						{t("updatedLabel")} {formatRelativeAge(fetchedAt, t("justNow"), t("never"))} (auto every{" "}
-						{held.data.refreshHours}h)
-					</span>
-					<span className={styles.panelToggles}>
-						<button
-							aria-pressed={panel === "publish"}
-							className={styles.bannerButton}
-							data-marketplace-publish-toggle=""
-							onClick={() => setPanel(panel === "publish" ? undefined : "publish")}
-							type="button"
-						>
-							{t("publishToggle")}
-						</button>
-						<button
-							aria-pressed={panel === "profiles"}
-							className={styles.bannerButton}
-							data-marketplace-profiles-toggle=""
-							onClick={() => setPanel(panel === "profiles" ? undefined : "profiles")}
-							type="button"
-						>
-							{t("profilesToggle")}
-						</button>
-					</span>
+				<div className={styles.metaSummary}>
+					{t("showing")} {visible.length} / {filtered.length} {t("pluginsCount")} · {installedCount}{" "}
+					{t("installedCount")}
 				</div>
+				<div
+					className={styles.secondaryControls}
+					data-marketplace-secondary-controls=""
+					data-open={filtersOpen ? "true" : "false"}
+					id={filtersPanelId}
+				>
+					<div className={styles.selectGroup}>
+						<select
+							aria-label={t("allCategories")}
+							className={styles.categorySelect}
+							data-marketplace-category=""
+							onChange={(e) => setCategory(e.target.value)}
+							value={category}
+						>
+							<option value={ALL_CATEGORY}>
+								{t("allCategories")} ({plugins.length})
+							</option>
+							<option value={INSTALLED_CATEGORY}>
+								{t("installedOnly")} ({installedCount})
+							</option>
+							<option value={UPDATES_CATEGORY}>
+								{t("updatesOnly")} ({updateCount})
+							</option>
+							<option value={NEW_CATEGORY}>
+								{t("newOnly")} ({newCount})
+							</option>
+							{categories.map(([cat, count]) => (
+								<option key={cat} value={cat}>
+									{cat} ({count})
+								</option>
+							))}
+						</select>
+						<select
+							aria-label={t("sortLabel")}
+							className={styles.categorySelect}
+							data-marketplace-sort=""
+							onChange={(e) => setSort(e.target.value)}
+							value={sort}
+						>
+							<option value="catalog">{t("sortCatalog")}</option>
+							<option value="name">{t("sortName")}</option>
+							<option value="version">{t("sortVersion")}</option>
+							<option value="installed">{t("sortInstalled")}</option>
+						</select>
+					</div>
 
-				<div className={styles.collectionRow} data-marketplace-collections="">
-					<button
-						aria-pressed={collection === undefined}
-						className={`${styles.collectionChip} ${collection === undefined ? styles.collectionChipActive : ""}`}
-						data-marketplace-collection="__all__"
-						onClick={() => setCollectionId(undefined)}
-						type="button"
-					>
-						{t("allPlugins")}
-					</button>
-					{COLLECTIONS.map((c) => {
-						const present = c.pluginIds.filter((id) => plugins.some((p) => p.id === id)).length;
-						return (
+					<div className={styles.metaExtras}>
+						<span>
+							{t("updatedLabel")} {formatRelativeAge(fetchedAt, t("justNow"), t("never"))} (auto every{" "}
+							{held.data.refreshHours}h)
+						</span>
+						<span className={styles.panelToggles}>
 							<button
-								aria-pressed={collectionId === c.id}
-								className={`${styles.collectionChip} ${collectionId === c.id ? styles.collectionChipActive : ""}`}
-								data-marketplace-collection={c.id}
-								key={c.id}
-								onClick={() => setCollectionId(collectionId === c.id ? undefined : c.id)}
+								aria-pressed={panel === "publish"}
+								className={styles.bannerButton}
+								data-marketplace-publish-toggle=""
+								onClick={() => {
+									setPanel(panel === "publish" ? undefined : "publish");
+									setFiltersOpen(false);
+								}}
 								type="button"
 							>
-								{c.title} ({present})
+								{t("publishToggle")}
 							</button>
-						);
-					})}
-				</div>
-
-				{collection !== undefined ? (
-					<div className={styles.collectionBanner} data-marketplace-collection-banner="">
-						<div className={styles.collectionBannerText}>
-							<strong>{collection.title}</strong>
-							<span>{collection.blurb}</span>
-							<span>
-								{collectionInstalled}/{collectionMembers.length} {t("collectionInstalled")}
-								{collectionMissing > 0
-									? ` · ${collectionMissing} ${collectionMissing === 1 ? t("collectionMissingOne") : t("collectionMissing")}`
-									: ""}
-							</span>
-							{installAll !== undefined ? (
-								<span data-marketplace-install-all-progress="">
-									{t("installingProgress")} {installAll.currentName} ({installAll.done + 1}/{installAll.total}
-									)…
-								</span>
-							) : null}
-						</div>
-						{edit !== undefined ? (
-							<Button
-								data-marketplace-install-all=""
-								density="compact"
-								disabled={
-									busyId !== undefined ||
-									installAll !== undefined ||
-									collectionMembers.every((p) => p.installed)
-								}
-								hierarchy="secondary"
-								onClick={() => void handleInstallAll()}
+							<button
+								aria-pressed={panel === "profiles"}
+								className={styles.bannerButton}
+								data-marketplace-profiles-toggle=""
+								onClick={() => {
+									setPanel(panel === "profiles" ? undefined : "profiles");
+									setFiltersOpen(false);
+								}}
 								type="button"
 							>
-								{collectionMembers.every((p) => p.installed) ? t("allInstalled") : t("installAll")}
-							</Button>
-						) : null}
+								{t("profilesToggle")}
+							</button>
+						</span>
+					</div>
+
+					<div className={styles.collectionRow} data-marketplace-collections="">
 						<button
-							className={styles.bannerButton}
-							data-marketplace-clear-collection=""
+							aria-pressed={collection === undefined}
+							className={`${styles.collectionChip} ${collection === undefined ? styles.collectionChipActive : ""}`}
+							data-marketplace-collection="__all__"
 							onClick={() => setCollectionId(undefined)}
 							type="button"
 						>
-							{t("showAll")}
+							{t("allPlugins")}
 						</button>
+						{COLLECTIONS.map((c) => {
+							const present = c.pluginIds.filter((id) => plugins.some((p) => p.id === id)).length;
+							return (
+								<button
+									aria-pressed={collectionId === c.id}
+									className={`${styles.collectionChip} ${collectionId === c.id ? styles.collectionChipActive : ""}`}
+									data-marketplace-collection={c.id}
+									key={c.id}
+									onClick={() => {
+										setCollectionId(collectionId === c.id ? undefined : c.id);
+										setFiltersOpen(false);
+									}}
+									type="button"
+								>
+									{c.title} ({present})
+								</button>
+							);
+						})}
 					</div>
-				) : null}
-
-				{updateCount > 0 && category !== UPDATES_CATEGORY ? (
-					<div className={styles.updateBanner} data-marketplace-updates-banner="">
-						<span>
-							{updateCount} {updateCount === 1 ? t("updateBannerOne") : t("updatesBanner")}
-						</span>
-						<button
-							className={styles.bannerButton}
-							data-marketplace-view-updates=""
-							onClick={() => {
-								setQuery("");
-								setAuthor(undefined);
-								setCollectionId(undefined);
-								setCategory(UPDATES_CATEGORY);
-							}}
-							type="button"
-						>
-							{t("viewUpdates")}
-						</button>
-					</div>
-				) : null}
-
-				{author !== undefined ? (
-					<div className={styles.authorBanner} data-marketplace-author-banner="">
-						<span>
-							{t("pluginsBy")} <strong>{author.name}</strong> ({authorCount})
-						</span>
-						{author.github !== undefined && /^https:\/\/github\.com\//i.test(author.github) ? (
-							<a href={author.github} rel="noopener noreferrer" target="_blank">
-								{t("authorGithub")}
-							</a>
+				</div>
+				{hasBanners ? (
+					<div className={styles.bannerStack}>
+						{collection !== undefined ? (
+							<div className={styles.collectionBanner} data-marketplace-collection-banner="">
+								<div className={styles.collectionBannerText}>
+									<strong>{collection.title}</strong>
+									<span>{collection.blurb}</span>
+									<span>
+										{collectionInstalled}/{collectionMembers.length} {t("collectionInstalled")}
+										{collectionMissing > 0
+											? ` · ${collectionMissing} ${collectionMissing === 1 ? t("collectionMissingOne") : t("collectionMissing")}`
+											: ""}
+									</span>
+									{installAll !== undefined ? (
+										<span data-marketplace-install-all-progress="">
+											{t("installingProgress")} {installAll.currentName} ({installAll.done + 1}/
+											{installAll.total})…
+										</span>
+									) : null}
+								</div>
+								{edit !== undefined ? (
+									<Button
+										data-marketplace-install-all=""
+										density="compact"
+										disabled={
+											busyId !== undefined ||
+											installAll !== undefined ||
+											collectionMembers.every((p) => p.installed)
+										}
+										hierarchy="secondary"
+										onClick={() => void handleInstallAll()}
+										type="button"
+									>
+										{collectionMembers.every((p) => p.installed) ? t("allInstalled") : t("installAll")}
+									</Button>
+								) : null}
+								<button
+									className={styles.bannerButton}
+									data-marketplace-clear-collection=""
+									onClick={() => setCollectionId(undefined)}
+									type="button"
+								>
+									{t("showAll")}
+								</button>
+							</div>
 						) : null}
-						<button
-							className={styles.bannerButton}
-							data-marketplace-clear-author=""
-							onClick={() => setAuthor(undefined)}
-							type="button"
-						>
-							{t("showAll")}
-						</button>
-					</div>
-				) : null}
 
-				{statusNote ? (
-					<div className={styles.statusBanner} data-marketplace-status="">
-						{statusNote}
+						{updateCount > 0 && category !== UPDATES_CATEGORY ? (
+							<div className={styles.updateBanner} data-marketplace-updates-banner="">
+								<span>
+									{updateCount} {updateCount === 1 ? t("updateBannerOne") : t("updatesBanner")}
+								</span>
+								<button
+									className={styles.bannerButton}
+									data-marketplace-view-updates=""
+									onClick={() => clearFilters(UPDATES_CATEGORY)}
+									type="button"
+								>
+									{t("viewUpdates")}
+								</button>
+							</div>
+						) : null}
+
+						{author !== undefined ? (
+							<div className={styles.authorBanner} data-marketplace-author-banner="">
+								<span>
+									{t("pluginsBy")} <strong>{author.name}</strong> ({authorCount})
+								</span>
+								{author.github !== undefined && /^https:\/\/github\.com\//i.test(author.github) ? (
+									<a href={author.github} rel="noopener noreferrer" target="_blank">
+										{t("authorGithub")}
+									</a>
+								) : null}
+								<button
+									className={styles.bannerButton}
+									data-marketplace-clear-author=""
+									onClick={() => setAuthor(undefined)}
+									type="button"
+								>
+									{t("showAll")}
+								</button>
+							</div>
+						) : null}
+
+						{statusNote ? (
+							<div className={styles.statusBanner} data-marketplace-status="" aria-live="polite">
+								{statusNote}
+							</div>
+						) : null}
+						<ErrorLine text={catalogAction.error ?? mutateAction.error} />
 					</div>
 				) : null}
-				<ErrorLine text={catalogAction.error ?? mutateAction.error} />
 			</div>
 
 			<div className={styles.scrollArea} data-marketplace-list="" ref={listRef}>
@@ -895,6 +941,7 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 						<div className={styles.panelActions}>
 							<input
 								accept="application/json,.json"
+								className={styles.fileInput}
 								data-marketplace-profile-file=""
 								onChange={(e) => void handleProfileFile(e.target.files?.[0])}
 								type="file"
@@ -957,7 +1004,25 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 				{catalogAction.pending && plugins.length === 0 ? (
 					<div className={styles.placeholder}>{t("loading")}</div>
 				) : filtered.length === 0 ? (
-					<div className={styles.placeholder}>{t("noMatches")}</div>
+					<div className={styles.placeholder}>
+						{t("noMatches")}
+						{plugins.length > 0 ? (
+							<button
+								className={styles.bannerButton}
+								data-marketplace-reset=""
+								type="button"
+								onClick={() => {
+									clearFilters(ALL_CATEGORY);
+									setSort("catalog");
+									listRef.current?.parentElement
+										?.querySelector<HTMLInputElement>("[data-marketplace-search]")
+										?.focus();
+								}}
+							>
+								{t("clearFilters")}
+							</button>
+						) : null}
+					</div>
 				) : (
 					<div className={styles.grid}>
 						{visible.map((plugin) => {
@@ -1033,13 +1098,18 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 											<button
 												className={styles.authorButton}
 												data-marketplace-author={authorKey(plugin)}
-												onClick={() =>
+												onClick={() => {
+													if (listRef.current) {
+														listRef.current.scrollTop = 0;
+														if (listRef.current.parentElement)
+															listRef.current.parentElement.scrollTop = 0;
+													}
 													setAuthor({
 														key: authorKey(plugin),
 														name: plugin.authorName,
 														...(plugin.authorGithub !== undefined ? { github: plugin.authorGithub } : {}),
-													})
-												}
+													});
+												}}
 												type="button"
 											>
 												{t("byAuthor")} {plugin.authorName}
@@ -1074,43 +1144,45 @@ export function MarketplaceBrowseView({ held }: ThingViewProps<typeof Marketplac
 											)}
 
 											{edit !== undefined ? (
-												plugin.installed ? (
-													<>
-														{updateAvailable ? (
+												<div className={styles.cardActions}>
+													{plugin.installed ? (
+														<>
+															{updateAvailable ? (
+																<Button
+																	data-marketplace-update={plugin.id}
+																	density="compact"
+																	disabled={busyId !== undefined || !plugin.installedSource}
+																	hierarchy="secondary"
+																	onClick={() => void handleUpdate(plugin)}
+																	type="button"
+																>
+																	{isBusy ? t("updating") : t("update")}
+																</Button>
+															) : null}
 															<Button
-																data-marketplace-update={plugin.id}
+																data-marketplace-remove={plugin.id}
 																density="compact"
 																disabled={busyId !== undefined || !plugin.installedSource}
-																hierarchy="secondary"
-																onClick={() => void handleUpdate(plugin)}
+																hierarchy="tertiary"
+																onClick={() => void handleRemove(plugin)}
 																type="button"
 															>
-																{isBusy ? t("updating") : t("update")}
+																{isBusy ? t("removing") : t("remove")}
 															</Button>
-														) : null}
+														</>
+													) : (
 														<Button
-															data-marketplace-remove={plugin.id}
+															data-marketplace-install={plugin.id}
 															density="compact"
-															disabled={busyId !== undefined || !plugin.installedSource}
-															hierarchy="tertiary"
-															onClick={() => void handleRemove(plugin)}
+															disabled={busyId !== undefined}
+															hierarchy="secondary"
+															onClick={() => void handleInstall(plugin)}
 															type="button"
 														>
-															{isBusy ? t("removing") : t("remove")}
+															{isBusy ? t("installing") : t("install")}
 														</Button>
-													</>
-												) : (
-													<Button
-														data-marketplace-install={plugin.id}
-														density="compact"
-														disabled={busyId !== undefined}
-														hierarchy="secondary"
-														onClick={() => void handleInstall(plugin)}
-														type="button"
-													>
-														{isBusy ? t("installing") : t("install")}
-													</Button>
-												)
+													)}
+												</div>
 											) : null}
 										</div>
 									</div>
