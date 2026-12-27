@@ -2,7 +2,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -519,6 +519,12 @@ export class MarketplaceClient {
 			}
 			const json = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 			const entries = parseCatalog(json);
+			if (cached !== undefined && cached.entries.length >= 50 && entries.length < cached.entries.length / 2) {
+				// A partial/shrunk directory response must not blank a working
+				// catalog or wipe New-badge history; serve the cache instead.
+				this.#kickPreviewResolution(url, cached.entries);
+				return fromCache(cached);
+			}
 			if (entries.length === 0) {
 				if (cached !== undefined && cached.entries.length > 0) {
 					// A broken/empty directory response must not blank a working catalog.
@@ -811,6 +817,13 @@ export class MarketplaceClient {
 				});
 			}
 			const pluginDir = path.join(repoDir, spec.subpath);
+			if (existsSync(pluginDir)) {
+				// A committed symlink must not point the install outside the clone.
+				const realRepo = await realpath(repoDir);
+				const realPlugin = await realpath(pluginDir);
+				if (realPlugin !== realRepo && !realPlugin.startsWith(realRepo + path.sep))
+					throw new Error(`Plugin subfolder "${spec.subpath}" resolves outside the cloned repository.`);
+			}
 			if (!existsSync(pluginDir)) {
 				throw new Error(`Plugin subfolder "${spec.subpath}" not found in cloned repository.`);
 			}
@@ -841,6 +854,11 @@ export class MarketplaceClient {
 	async removePlugin(source: string, signal?: AbortSignal): Promise<RemoveResult> {
 		const cleaned = source.trim();
 		if (!cleaned) throw new Error("Missing plugin source to remove.");
+		// Never exec a caller-supplied source: it must be an exact installed
+		// source (also blocks flag injection like "--json" / "--pi=other").
+		const installed = await this.listInstalledMap(signal);
+		if (cleaned.startsWith("-") || ![...installed.values()].includes(cleaned))
+			throw new Error("Plugin source is not installed on this Pi. Refresh and review again.");
 		try {
 			const { stdout, stderr } = await execFileAsync(this.piRoamBin, ["plugin", "remove", cleaned], {
 				timeout: EXEC_TIMEOUT_MS,
@@ -864,6 +882,11 @@ export class MarketplaceClient {
 	async updatePlugin(source: string, signal?: AbortSignal): Promise<RemoveResult> {
 		const cleaned = source.trim();
 		if (!cleaned) throw new Error("Missing plugin source to update.");
+		// Never exec a caller-supplied source: it must be an exact installed
+		// source (also blocks flag injection like "--json" / "--pi=other").
+		const installed = await this.listInstalledMap(signal);
+		if (cleaned.startsWith("-") || ![...installed.values()].includes(cleaned))
+			throw new Error("Plugin source is not installed on this Pi. Refresh and review again.");
 		try {
 			const { stdout, stderr } = await execFileAsync(this.piRoamBin, ["plugin", "update", cleaned], {
 				timeout: EXEC_TIMEOUT_MS,

@@ -1,3 +1,17 @@
+## [0.8.0]
+
+### Added
+
+- Saved plugins: save up to 200 plugin IDs per person on this Pi and find them again with the Saved filter. Saved IDs stay private and are not included in install profiles.
+- Copy link: share a link that opens an exact plugin in this Marketplace for someone who already has access. A link never changes the catalog or starts an install.
+- Installation review: before confirming an install, collection or profile import, inspect the resolved npm package, Git source or repository subfolder and declared requirements. The server checks the source against its current catalog snapshot.
+- Update review: installed plugins grouped by source with version comparison and GitHub Releases links where the repository is recognized. Updating or removing a source lists the known directory entries it affects; updates stay manual.
+
+### Changed
+
+- Narrow Marketplace panes now prioritize search and results, with larger touch controls.
+- Catalog loading is hardened (a broken or empty fetch no longer blanks a working cache), New badges survive refreshes without re-flooding, preview-image requests back off when GitHub pushes back, and browse state/focus are preserved across reloads.
+
 ## [0.7.0]
 
 ### Fixed

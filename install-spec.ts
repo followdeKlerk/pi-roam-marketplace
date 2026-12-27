@@ -17,20 +17,29 @@ export function resolveInstallSpec(plugin: { readonly repoUrl: string; readonly 
 	const cmd = plugin.installCmd.trim();
 	const repo = plugin.repoUrl.trim();
 
-	// 1. npm package
+	// 1. npm package: strict name grammar only. A catalog entry must not be
+	// able to smuggle file:/URL/tarball/placeholder sources past the review.
 	const npmMatch = /\bnpm:([^\s"'`#]+)/i.exec(cmd);
 	if (npmMatch?.[1]) {
-		return { kind: "direct", source: `npm:${npmMatch[1]}` };
+		const pkg = npmMatch[1];
+		if (!/^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._+-]*)?$/.test(pkg))
+			throw new Error(`Unsupported npm install source "npm:${pkg}".`);
+		return { kind: "direct", source: `npm:${pkg}` };
 	}
 
-	// 2. Explicit git: source in install_cmd
+	// 2. Explicit git: source in install_cmd: github.com owner/repo only
+	// (optionally https://-prefixed, optionally @ref). No ext::, ssh,
+	// upload-pack flags, or other hosts.
 	const gitMatch = /\bgit:([^\s"'`#]+)/i.exec(cmd);
 	if (gitMatch?.[1]) {
-		return { kind: "direct", source: `git:${gitMatch[1]}` };
+		const src = gitMatch[1];
+		if (!/^(https:\/\/)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(@[A-Za-z0-9][A-Za-z0-9._/-]*)?$/.test(src))
+			throw new Error(`Unsupported git install source "git:${src}".`);
+		return { kind: "direct", source: `git:${src}` };
 	}
 
 	// 3. Monorepo subdir URL: https://github.com/<owner>/<repo>/tree/<branch>/<subpath>
-	const treeMatch = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/tree\/[^/\s]+\/(.+?)\/?$/i.exec(repo);
+	const treeMatch = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/tree\/[^/\s]+\/(.+?)\/?$/i.exec(repo);
 	if (treeMatch?.[1] && treeMatch[2] && treeMatch[3]) {
 		const owner = treeMatch[1];
 		const repoName = treeMatch[2];
@@ -39,7 +48,7 @@ export function resolveInstallSpec(plugin: { readonly repoUrl: string; readonly 
 			return {
 				kind: "monorepo",
 				cloneUrl: `https://github.com/${owner}/${repoName}.git`,
-				dirName: `${owner}__${repoName}`.replace(/[^a-zA-Z0-9._-]/g, "_"),
+				dirName: `${owner.length}-${owner}__${repoName}`.replace(/[^a-zA-Z0-9._-]/g, "_"),
 				subpath,
 			};
 		}
@@ -47,8 +56,8 @@ export function resolveInstallSpec(plugin: { readonly repoUrl: string; readonly 
 
 	// 4. Direct https://github.com/<owner>/<repo> in install_cmd or repoUrl
 	const urlMatch =
-		/(https?:\/\/github\.com\/[^/\s"'`#]+\/[^/\s"'`#]+)/i.exec(cmd) ??
-		/(https?:\/\/github\.com\/[^/\s"'`#]+\/[^/\s"'`#]+)/i.exec(repo);
+		/(https:\/\/github\.com\/[^/\s"'`#]+\/[^/\s"'`#]+)/i.exec(cmd) ??
+		/(https:\/\/github\.com\/[^/\s"'`#]+\/[^/\s"'`#]+)/i.exec(repo);
 	if (urlMatch?.[1]) {
 		return { kind: "direct", source: urlMatch[1].replace(/\/+$/, "") };
 	}

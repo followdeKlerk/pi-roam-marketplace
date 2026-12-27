@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "ndk.marketplace",
-	"version": "0.7.0",
+	"version": "0.8.0",
 	"title": "Marketplace",
 	"description": "Browse, save, share and review community Pi Roam plugins before installing or updating them."
 }
